@@ -1,7 +1,7 @@
 //! Bridges the HTTP layer's runtime (string-typed) schema/query shapes onto `accreta`'s
 //! compile-time-generic API.
 //!
-//! Two things about `accreta`'s public API drive everything in this file (as of `accreta` 0.4.1):
+//! Two things about `accreta`'s public API drive everything in this file (as of `accreta` 0.5.0):
 //!
 //! 1. `TDigest::Aggregator::Input = f64` unconditionally, so `MeasureBuilder<T>::with::<TDigest>()`
 //!    only compiles for `T = f64`. There is no generic path that also covers `TDigest`, which is

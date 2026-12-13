@@ -4,6 +4,8 @@ All notable changes to the Accreta project are documented here.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-13
+
 ### Core (`accreta`)
 
 #### Fixed
@@ -48,6 +50,23 @@ All notable changes to the Accreta project are documented here.
 - New opt-in feature `fast-dictionary-hash` also uses the fast hasher for the string
   dictionaries (about 164 -> 140 ns/sample). It is off by default because dimension values are
   often client-supplied and the hasher is only minimally resistant to hash flooding.
+
+### Bindings
+
+Updated to `0.3.2`. Bump the pinned `accreta` version to `0.5.0` in each binding's manifest.
+No binding source changes: engines built through the bindings pick up the rollup fix
+automatically. The new core APIs (`ingest_with_outcome`, `seal` and the `pipeline` module) are
+not exposed through the bindings yet.
+
+### Metrics (`accreta-metrics`)
+
+Released as `0.3.2`.
+
+#### Changed
+
+- Updated the `accreta` dependency to `0.5.0`. No changes to the HTTP API.
+
+---
 
 ## [0.4.1] - 2026-10-14
 
@@ -99,6 +118,12 @@ All notable changes to the Accreta project are documented here.
 
 - `Aggregator::NAME` and `AggregateFactory::name()` remain `&'static str`, since
   they come from types rather than runtime input.
+
+#### Known issue
+
+- `Engine::rollup()` could double count once retention had pruned the children of a bucket
+  that was later updated again (late data, or a bucket still accumulating). Verified on `0.4.1`.
+  Fixed in `0.5.0`.
 
 ### Bindings
 

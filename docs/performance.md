@@ -1,7 +1,6 @@
 # Performance and memory
 
-Measured in December 2026 on accreta 0.4.1 plus the changes listed under *Unreleased* in the
-[CHANGELOG](../CHANGELOG.md). The numbers are indicative, not guarantees: they come from two
+Measured in December 2026 on accreta 0.5.0 (see the [CHANGELOG](../CHANGELOG.md)). The numbers are indicative, not guarantees: they come from two
 specific machines and a synthetic workload (see [Limits of this data](#limits-of-this-data)).
 
 ## Summary

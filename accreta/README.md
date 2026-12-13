@@ -45,7 +45,7 @@ no-op.
 
 ```toml
 [dependencies]
-accreta = "0.4"
+accreta = "0.5"
 ```
 
 ### Cargo features
@@ -294,7 +294,7 @@ cargo run --example tdigest_quantiles
 ```
 
 Measured results, the benchmarking method and the memory model are documented in
-[`docs/performance.md`](../docs/performance.md).
+[`docs/performance.md`](https://github.com/StoyanTc/accreta/blob/main/docs/performance.md).
 
 Benchmarks (run with `--release`, ideally on an idle machine):
 
