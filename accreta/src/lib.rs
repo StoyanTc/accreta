@@ -134,8 +134,10 @@ pub mod dimensions;
 pub mod engine;
 pub mod erased;
 pub mod errors;
+pub(crate) mod level_ops;
 pub mod measures;
 pub mod monoid;
+pub mod pipeline;
 pub mod retention;
 pub mod sample;
 
@@ -146,7 +148,10 @@ pub use dimensions::{
     DimensionDictionary, DimensionId, DimensionKey, DimensionMask, DimensionValueId,
     DimensionValues,
 };
-pub use engine::Engine;
+pub use engine::{Engine, IngestOutcome, IngestStats};
 pub use monoid::Monoid;
+pub use pipeline::{
+    ApplyError, ApplyReport, RollupEngine, RollupSnapshot, RollupStats, SealedBatch,
+};
 pub use retention::Retention;
 pub use sample::Sample;

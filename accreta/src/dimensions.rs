@@ -129,7 +129,22 @@ pub struct DimensionKey {
     values: Vec<DimensionValueId>,
 }
 
+impl std::borrow::Borrow<[DimensionValueId]> for DimensionKey {
+    fn borrow(&self) -> &[DimensionValueId] {
+        // `DimensionKey`'s derived `Hash`/`Eq` hash and compare exactly its `values`, as `[T]`
+        // does, which is what `Borrow` requires.
+        &self.values
+    }
+}
+
 impl DimensionKey {
+    /// Build a key from a slice of per-dimension values.
+    pub(crate) fn from_slice(values: &[DimensionValueId]) -> Self {
+        Self {
+            values: values.to_vec(),
+        }
+    }
+
     /// Returns the values making up this key, in the order they were built
     /// (full keys are in `DimensionId` order; projected keys follow the
     /// mask's iteration order).
@@ -190,6 +205,21 @@ impl DimensionDictionary {
     /// never allocated by this dictionary.
     pub fn resolve(&self, id: DimensionValueId) -> Option<&str> {
         self.names.get(id as usize).map(String::as_str)
+    }
+
+    /// Number of values interned so far; also the id the next new value will get.
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// `true` if no value has been interned yet.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The values with ids `from..`, in id order.
+    pub(crate) fn names_from(&self, from: usize) -> &[String] {
+        &self.names[from.min(self.names.len())..]
     }
 }
 

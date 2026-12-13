@@ -2,6 +2,44 @@
 
 All notable changes to the Accreta project are documented here.
 
+## [Unreleased]
+
+### Core (`accreta`)
+
+#### Fixed
+
+- **Double counting in `rollup()` once retention had pruned children.** After a level had been
+  pruned, the "merge into the existing parent" path merged each dirty child's *entire* state, so
+  a child that was rolled up before and then received more data (late data, or simply the current
+  minute accumulating) was added again on every sweep. Rollups now fold only each bucket's new
+  contribution, exactly once. Regression test:
+  `engine::tests::re_dirtied_child_is_not_double_counted_after_child_pruning`.
+
+#### Added
+
+- `Engine::ingest_with_outcome` (`IngestOutcome`: `Applied` / `LateFolded` / `Dropped`) and
+  `Engine::stats()`. `ingest` keeps its signature and behaviour for non-pruned engines.
+- `pipeline` module: `Engine::seal()` -> `SealedBatch`, `RollupEngine::apply`/`prune`/`snapshot`,
+  and an immutable `RollupSnapshot`, for running ingestion, rollup and reads on different threads
+  without locks. Plus `Engine::query_range_by_value` and `pipeline::merge_grouped_by_value` for
+  combining results across shards.
+- `Bucket::take_delta`/`has_pending_delta`, `Schema::same_as`, `DimensionDictionary::len`.
+- `tests/rollup_consistency.rs` (randomised differential tests against a brute-force oracle,
+  including retention and heavy lateness) and `tests/pipeline_concurrency.rs` (multi-threaded).
+
+#### Changed
+
+- Rollup cost is proportional to new data instead of re-merging every child of each affected
+  parent, and coarser levels are no longer rebuilt from children. In a 2M-sample run with a
+  rollup every 5 simulated seconds, total rollup time went from 128 ms to 46 ms.
+- `prune()` no longer depends on parent/child state: any bucket may be dropped except a second
+  bucket with unfolded data.
+- `ingest` reuses internal buffers and looks groups up by borrowed key, so the steady state
+  allocates nothing (131 ns/sample vs 156 ns on the same machine and workload).
+- Range queries start at the bucket containing the range instead of scanning every bucket.
+- A wrong dimension count is rejected before anything is interned when the iterator reports an
+  exact length (arrays, slices, `Vec`s).
+
 ## [0.4.1] - 2026-10-14
 
 ### Core (`accreta`)
