@@ -293,6 +293,9 @@ cargo run --example custom_aggregate
 cargo run --example tdigest_quantiles
 ```
 
+Measured results, the benchmarking method and the memory model are documented in
+[`docs/performance.md`](../docs/performance.md).
+
 Benchmarks (run with `--release`, ideally on an idle machine):
 
 ```sh
