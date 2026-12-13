@@ -8,17 +8,52 @@ use crate::aggregate_set::{AggregateSet, Schema};
 use crate::bucket::{Bucket, BucketLevel};
 use crate::dimensions::{DimensionDictionaries, DimensionKey, DimensionMask};
 use crate::errors::{IngestError, SchemaError};
-use crate::measures::{MeasureId, MeasureValue, MeasureValues};
+use crate::level_ops;
+use crate::measures::{MeasureId, MeasureValue};
+use crate::pipeline::{DictionaryUpdate, SealedBatch};
 use crate::retention::Retention;
-use crate::sample::Sample;
-use crate::{DimensionId, DimensionValueId, DimensionValues};
+use crate::{DimensionId, DimensionValueId};
+
+/// What [`Engine::ingest_with_outcome`] did with a sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IngestOutcome {
+    /// The sample landed in a second bucket that is still within retention.
+    Applied,
+    /// The sample is older than the `Second` retention window. It is not kept at second
+    /// resolution for long, but its contribution is folded into every coarser level that
+    /// still covers its time.
+    LateFolded,
+    /// The sample is older than the retention window of *every* level, so it contributes
+    /// nothing anywhere and was discarded.
+    Dropped,
+}
+
+/// Running counters of [`IngestOutcome`]s, see [`Engine::stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IngestStats {
+    /// Samples counted as [`IngestOutcome::Applied`].
+    pub applied: u64,
+    /// Samples counted as [`IngestOutcome::LateFolded`].
+    pub late_folded: u64,
+    /// Samples counted as [`IngestOutcome::Dropped`].
+    pub dropped: u64,
+}
 
 /// The in-memory aggregation engine.
 ///
 /// `Engine` owns one [`Bucket`] map per [`BucketLevel`]. Raw samples are only ever folded into
 /// [`BucketLevel::Second`] buckets (via [`Engine::ingest`]); every coarser level is derived
-/// exclusively by [`Engine::rollup`], which merges each level's buckets into the level above,
-/// never touching a [`Sample`] again.
+/// exclusively by [`Engine::rollup`], which merges aggregate *states* upward, never touching a
+/// [`Sample`] again.
+///
+/// # Fold-once rollups
+///
+/// Each second bucket keeps, next to its running total, the contributions that have not yet
+/// been folded upward (its *delta*). [`Engine::rollup`] detaches every pending delta and merges
+/// it into the matching bucket of every coarser level exactly once. Because only new data is
+/// ever merged, a bucket that is updated again later (late or out-of-order samples) cannot be
+/// double counted, and coarser levels never need to be rebuilt from their children -- which
+/// also means retention can discard children freely.
 ///
 /// All aggregate types tracked by every bucket, at every level, are defined by one [`Schema`]
 /// supplied at construction — this is what lets rollups add new aggregates later (Variance,
@@ -34,16 +69,21 @@ pub struct Engine {
     dictionaries: DimensionDictionaries,
     buckets: BTreeMap<BucketLevel, BTreeMap<DateTime<Utc>, Bucket>>,
     retention: Retention,
-    /// Child bucket starts, per level, created or updated since that level was last consumed as
-    /// a rollup source. Drives incremental [`Engine::rollup`]: only the parent buckets these
-    /// could affect get recomputed, not every parent bucket at that level. Always fully drained
-    /// by a completed `rollup()` call — see that method's docs for why [`Engine::prune`] depends
-    /// on that invariant.
-    dirty: HashMap<BucketLevel, BTreeSet<DateTime<Utc>>>,
-    /// High-water mark of timestamps that have been discarded by [`Engine::prune`] at each level.
-    /// Informs [`Engine::rollup`] when an existing parent bucket cannot be safely rebuilt from
-    /// scratch from surviving children without losing data from previously pruned children.
-    pruned_cutoff: HashMap<BucketLevel, DateTime<Utc>>,
+    /// Starts of second buckets holding a pending delta, i.e. data not yet folded into coarser
+    /// levels. Drained by [`Engine::rollup`].
+    dirty: BTreeSet<DateTime<Utc>>,
+    /// High-water mark of the retention cutoff applied by [`Engine::prune`] at each level. A
+    /// contribution whose bucket at some level ends at or before that level's cutoff is not
+    /// folded into that level (it would only be pruned again immediately).
+    pruned_cutoff: [Option<DateTime<Utc>>; BucketLevel::ALL.len()],
+    stats: IngestStats,
+    /// Reused per-call buffers so a steady-state `ingest` allocates nothing.
+    scratch_measures: Vec<MeasureValue>,
+    scratch_dimensions: Vec<DimensionValueId>,
+    /// How many dictionary entries per dimension have already been handed out by [`Engine::seal`].
+    dictionary_exported: Vec<usize>,
+    /// Sequence number of the next [`SealedBatch`].
+    next_seal_seq: u64,
 }
 
 impl Engine {
@@ -57,7 +97,8 @@ impl Engine {
     /// Create a new engine tracking the aggregates described by `schema`, discarding buckets
     /// older than `retention` allows for their level whenever [`Engine::prune`] is called.
     pub fn with_retention(schema: Schema, retention: Retention) -> Self {
-        let dictionaries = DimensionDictionaries::new(schema.dimension_count());
+        let schema_dimension_count = schema.dimension_count();
+        let dictionaries = DimensionDictionaries::new(schema_dimension_count);
 
         let buckets = BucketLevel::ALL
             .into_iter()
@@ -68,8 +109,13 @@ impl Engine {
             dictionaries,
             buckets,
             retention,
-            dirty: HashMap::new(),
-            pruned_cutoff: HashMap::new(),
+            dirty: BTreeSet::new(),
+            pruned_cutoff: [None; BucketLevel::ALL.len()],
+            stats: IngestStats::default(),
+            scratch_measures: Vec::new(),
+            scratch_dimensions: Vec::new(),
+            dictionary_exported: vec![0; schema_dimension_count],
+            next_seal_seq: 0,
         }
     }
 
@@ -89,23 +135,27 @@ impl Engine {
         self.retention = retention;
     }
 
-    /// Validate and convert raw measure inputs into [`MeasureValues`], checking that the count
-    /// and type of each value matches this engine's [`Schema`].
-    fn build_measure_values<I>(&self, values: I) -> Result<MeasureValues, IngestError>
+    /// Validate raw measure inputs against the schema and write them into `out`.
+    fn fill_measure_values<I>(
+        schema: &Schema,
+        values: I,
+        out: &mut Vec<MeasureValue>,
+    ) -> Result<(), IngestError>
     where
         I: IntoIterator,
         I::Item: Into<MeasureValue>,
     {
-        let values: Vec<MeasureValue> = values.into_iter().map(Into::into).collect();
+        out.clear();
+        out.extend(values.into_iter().map(Into::into));
 
-        if values.len() != self.schema.measure_count() {
+        if out.len() != schema.measure_count() {
             return Err(IngestError::MeasureCount {
-                expected: self.schema.measure_count(),
-                actual: values.len(),
+                expected: schema.measure_count(),
+                actual: out.len(),
             });
         }
 
-        for (definition, value) in self.schema.measures().zip(&values) {
+        for (definition, value) in schema.measures().zip(out.iter()) {
             let actual = value.data_type();
 
             if actual != definition.data_type {
@@ -118,36 +168,57 @@ impl Engine {
             }
         }
 
-        Ok(MeasureValues::new(values))
+        Ok(())
     }
 
-    /// Validate and convert raw dimension string values into [`DimensionValues`], interning each
-    /// one into this engine's dimension dictionaries and checking that the count matches this
-    /// engine's [`Schema`].
-    fn build_dimension_values<I>(&mut self, values: I) -> Result<DimensionValues, IngestError>
+    /// Validate raw dimension string values against the schema, interning each one, and write
+    /// the resulting ids into `out`.
+    ///
+    /// When the iterator knows its exact length (arrays, slices, `Vec`s) a wrong count is
+    /// rejected before anything is interned, so malformed input never grows the dictionaries.
+    fn fill_dimension_values<I>(
+        schema: &Schema,
+        dictionaries: &mut DimensionDictionaries,
+        values: I,
+        out: &mut Vec<DimensionValueId>,
+    ) -> Result<(), IngestError>
     where
         I: IntoIterator,
         I::Item: AsRef<str>,
     {
-        let values: Vec<_> = values.into_iter().collect();
+        let expected = schema.dimension_count();
+        let iter = values.into_iter();
 
-        if values.len() != self.schema.dimension_count() {
+        out.clear();
+        if let (lower, Some(upper)) = iter.size_hint()
+            && lower == upper
+            && upper != expected
+        {
             return Err(IngestError::DimensionCount {
-                expected: self.schema.dimension_count(),
-                actual: values.len(),
+                expected,
+                actual: upper,
             });
         }
 
-        let ids = values
-            .into_iter()
-            .enumerate()
-            .map(|(index, value)| {
-                self.dictionaries
-                    .get_or_insert(DimensionId(index as u8), value.as_ref())
-            })
-            .collect();
+        // Iterators without an exact size hint are counted as they are consumed; the first
+        // `expected` values are interned, anything beyond that only bumps the count.
+        let mut seen = 0usize;
+        for value in iter {
+            if seen < expected {
+                out.push(dictionaries.get_or_insert(DimensionId(seen as u8), value.as_ref()));
+            }
+            seen += 1;
+        }
 
-        Ok(DimensionValues::new(ids))
+        if seen != expected {
+            out.clear();
+            return Err(IngestError::DimensionCount {
+                expected,
+                actual: seen,
+            });
+        }
+
+        Ok(())
     }
 
     /// Resolve an interned dimension value id back to the string it was ingested as.
@@ -161,7 +232,9 @@ impl Engine {
     /// Fold one raw sample into the appropriate second bucket, creating it if necessary.
     ///
     /// This is the only entry point for raw data. Coarser levels are not touched here; call
-    /// [`Engine::rollup`] to propagate the change upward.
+    /// [`Engine::rollup`] to propagate the change upward. A sample that is older than the
+    /// retention window is not an error: it is folded into whichever levels still cover its
+    /// time (see [`Engine::ingest_with_outcome`] to find out which case applied).
     pub fn ingest<M, D>(
         &mut self,
         timestamp: DateTime<Utc>,
@@ -174,16 +247,73 @@ impl Engine {
         D: IntoIterator,
         D::Item: AsRef<str>,
     {
-        let measures = self.build_measure_values(measures)?;
-        let dimensions = self.build_dimension_values(dimensions)?;
+        self.ingest_with_outcome(timestamp, measures, dimensions)
+            .map(|_| ())
+    }
 
-        let sample = Sample {
+    /// Like [`Engine::ingest`], additionally reporting how the sample was placed.
+    ///
+    /// Errors are reserved for malformed input (wrong measure or dimension count, wrong
+    /// measure type); lateness is reported through [`IngestOutcome`], never as an error.
+    pub fn ingest_with_outcome<M, D>(
+        &mut self,
+        timestamp: DateTime<Utc>,
+        measures: M,
+        dimensions: D,
+    ) -> Result<IngestOutcome, IngestError>
+    where
+        M: IntoIterator,
+        M::Item: Into<MeasureValue>,
+        D: IntoIterator,
+        D::Item: AsRef<str>,
+    {
+        let mut measure_buf = std::mem::take(&mut self.scratch_measures);
+        let mut dimension_buf = std::mem::take(&mut self.scratch_dimensions);
+        let result = self.ingest_buffers(
             timestamp,
             measures,
             dimensions,
-        };
-        let start = BucketLevel::Second.truncate(sample.timestamp);
-        let schema = self.schema.clone();
+            &mut measure_buf,
+            &mut dimension_buf,
+        );
+        self.scratch_measures = measure_buf;
+        self.scratch_dimensions = dimension_buf;
+        result
+    }
+
+    fn ingest_buffers<M, D>(
+        &mut self,
+        timestamp: DateTime<Utc>,
+        measures: M,
+        dimensions: D,
+        measure_buf: &mut Vec<MeasureValue>,
+        dimension_buf: &mut Vec<DimensionValueId>,
+    ) -> Result<IngestOutcome, IngestError>
+    where
+        M: IntoIterator,
+        M::Item: Into<MeasureValue>,
+        D: IntoIterator,
+        D::Item: AsRef<str>,
+    {
+        Self::fill_measure_values(&self.schema, measures, measure_buf)?;
+        Self::fill_dimension_values(
+            &self.schema,
+            &mut self.dictionaries,
+            dimensions,
+            dimension_buf,
+        )?;
+
+        let start = BucketLevel::Second.truncate(timestamp);
+        let outcome = self.classify(start);
+        match outcome {
+            IngestOutcome::Applied => self.stats.applied += 1,
+            IngestOutcome::LateFolded => self.stats.late_folded += 1,
+            IngestOutcome::Dropped => {
+                self.stats.dropped += 1;
+                return Ok(outcome);
+            }
+        }
+
         let second_buckets = self
             .buckets
             .get_mut(&BucketLevel::Second)
@@ -191,14 +321,44 @@ impl Engine {
         second_buckets
             .entry(start)
             .or_insert_with(|| Bucket::new(BucketLevel::Second, start))
-            .update(&sample, &schema);
+            .update_slices(dimension_buf, measure_buf, &self.schema);
 
-        self.dirty
-            .entry(BucketLevel::Second)
-            .or_default()
-            .insert(start);
+        self.dirty.insert(start);
 
-        Ok(())
+        Ok(outcome)
+    }
+
+    /// Counters of how every sample ingested so far was placed.
+    pub fn stats(&self) -> IngestStats {
+        self.stats
+    }
+
+    /// `true` if folding into `level` would be pointless because the bucket containing `start`
+    /// ends at or before that level's pruned cutoff.
+    fn below_floor(&self, level: BucketLevel, start: DateTime<Utc>) -> bool {
+        match self.pruned_cutoff[level as usize] {
+            None => false,
+            // `start` is already a second boundary here, so skip the generic truncate.
+            Some(cutoff) if level == BucketLevel::Second => level.bucket_end(start) <= cutoff,
+            Some(cutoff) => level.bucket_end(level.truncate(start)) <= cutoff,
+        }
+    }
+
+    /// Decide how a sample falling into the second bucket at `start` will be placed.
+    fn classify(&self, start: DateTime<Utc>) -> IngestOutcome {
+        if self.pruned_cutoff[BucketLevel::Second as usize].is_none()
+            || !self.below_floor(BucketLevel::Second, start)
+        {
+            return IngestOutcome::Applied;
+        }
+        let covered = BucketLevel::ALL[1..]
+            .iter()
+            .any(|&level| !self.below_floor(level, start));
+        if covered {
+            IngestOutcome::LateFolded
+        } else {
+            IngestOutcome::Dropped
+        }
     }
 
     /// Fold a batch of samples in one call.
@@ -217,99 +377,91 @@ impl Engine {
         Ok(())
     }
 
-    /// Recompute every coarser bucket affected by data that changed since the last call.
+    /// Fold everything ingested since the last call into every coarser level.
     ///
-    /// This is incremental, not a full rebuild: only the parent buckets whose children actually
-    /// changed — new samples ingested, or a previously-rolled-up child updated by late or
-    /// out-of-order data — get reprocessed. A bucket at a coarser level whose children haven't
-    /// changed since the last `rollup()` call is left completely untouched.
+    /// Each second bucket's pending delta (the samples it absorbed since it was last folded) is
+    /// detached and merged exactly once into the Minute, Hour, Day, Week, Month and Year
+    /// buckets containing it, creating them as needed. A coarser level whose bucket for that
+    /// time has already been pruned past its retention cutoff is skipped.
     ///
-    /// When no children for an affected parent have been pruned, the parent is fully recomputed
-    /// from its current complete set of children at the level below it (handling in-place updates
-    /// to unpruned children without delta arithmetic). If earlier children in that parent's span
-    /// have already been pruned by retention, recomputing from scratch would drop their historical
-    /// contribution; in that case, the existing parent bucket is preserved and newly dirty children
-    /// are merged directly into it.
+    /// Cost is proportional to the amount of *new* data, not to the size of the affected
+    /// coarser buckets, and merging only ever adds state, so a late sample landing in an
+    /// already-folded second contributes only itself.
     ///
-    /// A change still cascades all the way from `Second` up through `Year` in one call: levels
-    /// are processed in [`BucketLevel::ALL`] order, and a level's affected parents are marked
-    /// dirty for the level above before moving on, so they're picked up within the same call. In
-    /// particular, this method always leaves `self.dirty` fully empty when it returns — see
-    /// [`Engine::prune`], which depends on that.
+    /// This method always leaves nothing pending when it returns, which is what lets
+    /// [`Engine::prune`] safely discard any bucket without consulting its parents or children.
     pub fn rollup(&mut self) {
-        for level in BucketLevel::ALL {
-            let Some(dirty_children) = self.dirty.remove(&level) else {
+        let dirty = std::mem::take(&mut self.dirty);
+        for start in dirty {
+            let Some(delta) = self
+                .buckets
+                .get_mut(&BucketLevel::Second)
+                .and_then(|seconds| seconds.get_mut(&start))
+                .and_then(Bucket::take_delta)
+            else {
                 continue;
             };
-            if dirty_children.is_empty() {
+            self.fold_delta(&delta);
+        }
+    }
+
+    /// Detach everything pending, *without* folding it into this engine's coarser levels, as an
+    /// owned [`SealedBatch`] another thread can apply to a [`crate::pipeline::RollupEngine`].
+    ///
+    /// This is the cheap half of a rollup -- it moves data, it does not merge any -- so the
+    /// thread that owns the engine only pays for it, while the merging work happens elsewhere,
+    /// concurrently with further ingestion. After sealing, this engine's own coarser levels
+    /// stay empty: query the `RollupEngine` for them. (Use [`Engine::rollup`] instead for the
+    /// single-threaded, in-place flavour; do not mix the two on one engine.)
+    ///
+    /// Batches carry a sequence number and must be applied in the order they were sealed.
+    pub fn seal(&mut self) -> SealedBatch {
+        let dirty = std::mem::take(&mut self.dirty);
+        let mut deltas = Vec::with_capacity(dirty.len());
+        if let Some(seconds) = self.buckets.get_mut(&BucketLevel::Second) {
+            for start in dirty {
+                if let Some(delta) = seconds.get_mut(&start).and_then(Bucket::take_delta) {
+                    deltas.push(delta);
+                }
+            }
+        }
+
+        let mut dictionary = Vec::new();
+        for (index, dict) in self.dictionaries.dictionaries.iter().enumerate() {
+            let from = self.dictionary_exported[index];
+            if dict.len() > from {
+                dictionary.push(DictionaryUpdate {
+                    dimension: DimensionId(index as u8),
+                    first_id: from as DimensionValueId,
+                    names: dict.names_from(from).to_vec(),
+                });
+                self.dictionary_exported[index] = dict.len();
+            }
+        }
+
+        let seq = self.next_seal_seq;
+        self.next_seal_seq += 1;
+        SealedBatch {
+            seq,
+            schema: self.schema.clone(),
+            deltas,
+            dictionary,
+        }
+    }
+
+    /// Merge one detached delta into every coarser level that still covers its time.
+    fn fold_delta(&mut self, delta: &Bucket) {
+        for &level in &BucketLevel::ALL[1..] {
+            if self.below_floor(level, delta.start()) {
                 continue;
             }
-
-            for &parent_level in level.rollup_targets() {
-                let mut affected_parents: BTreeSet<DateTime<Utc>> = BTreeSet::new();
-                for &child_start in &dirty_children {
-                    affected_parents.insert(parent_level.truncate(child_start));
-                }
-
-                enum ParentUpdate {
-                    MergePruned(DateTime<Utc>, Vec<Bucket>),
-                    Rebuilt(DateTime<Utc>, Bucket),
-                }
-
-                let children = &self.buckets[&level];
-                let level_cutoff = self.pruned_cutoff.get(&level).copied();
-                let mut updates = Vec::with_capacity(affected_parents.len());
-
-                for &parent_start in &affected_parents {
-                    let parent_end = parent_level.bucket_end(parent_start);
-                    let children_pruned = level_cutoff.is_some_and(|cutoff| parent_start < cutoff);
-
-                    if children_pruned {
-                        let to_merge: Vec<Bucket> = dirty_children
-                            .range(parent_start..parent_end)
-                            .filter_map(|s| children.get(s).cloned())
-                            .collect();
-                        updates.push(ParentUpdate::MergePruned(parent_start, to_merge));
-                    } else {
-                        let mut parent = Bucket::new(parent_level, parent_start);
-                        for child in children.range(parent_start..parent_end).map(|(_, b)| b) {
-                            parent.merge(child);
-                        }
-                        updates.push(ParentUpdate::Rebuilt(parent_start, parent));
-                    }
-                }
-
-                let parent_buckets = self
-                    .buckets
-                    .get_mut(&parent_level)
-                    .expect("every level is always present");
-
-                for update in updates {
-                    match update {
-                        ParentUpdate::MergePruned(start, to_merge) => {
-                            if let Some(parent) = parent_buckets.get_mut(&start) {
-                                for child in to_merge {
-                                    parent.merge(&child);
-                                }
-                            } else {
-                                let mut parent = Bucket::new(parent_level, start);
-                                for child in to_merge {
-                                    parent.merge(&child);
-                                }
-                                parent_buckets.insert(start, parent);
-                            }
-                        }
-                        ParentUpdate::Rebuilt(start, bucket) => {
-                            parent_buckets.insert(start, bucket);
-                        }
-                    }
-                }
-
-                self.dirty
-                    .entry(parent_level)
-                    .or_default()
-                    .extend(affected_parents);
-            }
+            let start = level.truncate(delta.start());
+            self.buckets
+                .get_mut(&level)
+                .expect("every level is always present")
+                .entry(start)
+                .or_insert_with(|| Bucket::new(level, start))
+                .merge(delta);
         }
     }
 
@@ -342,22 +494,13 @@ impl Engine {
         range_end: DateTime<Utc>,
         measure: MeasureId,
     ) -> Result<AggregateSet, SchemaError> {
-        let mut acc = self.schema.empty_set(measure)?;
-
-        for bucket in self.buckets(level) {
-            if bucket.start() < range_end && bucket.end() > range_start {
-                for sets in bucket.groups() {
-                    let aggregates = sets
-                        .1
-                        .get(measure.index())
-                        .expect("bucket measure sets are aligned with schema");
-
-                    acc.merge(aggregates);
-                }
-            }
-        }
-
-        Ok(acc)
+        level_ops::query_range(
+            &self.schema,
+            level_ops::overlapping(&self.buckets[&level], level, range_start, range_end),
+            range_start,
+            range_end,
+            measure,
+        )
     }
 
     /// Query a time range and group the result by the dimensions selected by `group_by`.
@@ -375,37 +518,31 @@ impl Engine {
         measure: MeasureId,
         group_by: DimensionMask,
     ) -> Result<HashMap<DimensionKey, AggregateSet>, SchemaError> {
-        // Validate the measure before doing any work.
-        self.schema
-            .measure(measure)
-            .ok_or(SchemaError::InvalidMeasureId(measure))?;
+        level_ops::query_range_grouped(
+            &self.schema,
+            level_ops::overlapping(&self.buckets[&level], level, range_start, range_end),
+            range_start,
+            range_end,
+            measure,
+            group_by,
+        )
+    }
 
-        let mut result = HashMap::new();
-
-        for bucket in self.buckets(level) {
-            if bucket.start() >= range_end || bucket.end() <= range_start {
-                continue;
-            }
-
-            for (full_key, sets) in bucket.groups() {
-                let aggregates = sets
-                    .get(measure.index())
-                    .expect("bucket measure sets are aligned with schema");
-
-                let key = full_key.project(group_by);
-
-                result
-                    .entry(key)
-                    .or_insert_with(|| {
-                        self.schema
-                            .empty_set(measure)
-                            .expect("measure was validated above")
-                    })
-                    .merge(aggregates);
-            }
-        }
-
-        Ok(result)
+    /// Like [`Self::query_range_grouped`], but keyed by the dimension *strings* (ordered like
+    /// `group_by`) instead of engine-local ids. Results from several engines -- e.g. shards --
+    /// can be combined with [`crate::pipeline::merge_grouped_by_value`].
+    pub fn query_range_by_value(
+        &self,
+        level: BucketLevel,
+        range_start: DateTime<Utc>,
+        range_end: DateTime<Utc>,
+        measure: MeasureId,
+        group_by: DimensionMask,
+    ) -> Result<HashMap<Vec<String>, AggregateSet>, SchemaError> {
+        let grouped = self.query_range_grouped(level, range_start, range_end, measure, group_by)?;
+        Ok(level_ops::resolve_grouped(grouped, group_by, |dim, id| {
+            self.resolve_dimension_value(dim, id)
+        }))
     }
 
     /// Discard buckets older than their level's configured [`Retention`] window.
@@ -416,50 +553,27 @@ impl Engine {
     /// with no configured limit, and levels with no buckets yet, are left untouched.
     ///
     /// This is deliberately not called automatically by [`Engine::rollup`]: rollups only ever
-    /// merge state (never deleting anything), which is the crate's core invariant, while `prune`
-    /// is the one place data actually leaves the engine. Call it explicitly on whatever schedule
-    /// suits your workload — typically right after `rollup`.
+    /// merge state (never deleting anything), while `prune` is the one place data actually
+    /// leaves the engine. Call it explicitly on whatever schedule suits your workload —
+    /// typically right after `rollup`.
     ///
-    /// A bucket that hasn't been rolled up into its parent yet is never discarded, even if it's
-    /// past its retention cutoff — pruning it before [`Engine::rollup`] has folded it upward
-    /// would permanently lose its contribution to every coarser level, since `rollup()` can only
-    /// ever see what's still present in this engine's bucket storage. Calling `rollup()` before
-    /// `prune()`, as documented above, means this case does not normally arise — a completed
-    /// `rollup()` call always leaves nothing dirty — so this is a backstop for out-of-order calls,
-    /// not a substitute for calling `rollup()` first.
+    /// A second bucket that still holds a pending delta is never discarded, even if it is past
+    /// its retention cutoff: pruning it before [`Engine::rollup`] has folded it upward would
+    /// permanently lose its contribution to every coarser level. Every other bucket can go
+    /// regardless of its neighbours, because parents are never rebuilt from children.
     pub fn prune(&mut self) {
         for level in BucketLevel::ALL {
             let Some(max_age) = self.retention.max_age_for(level) else {
                 continue;
             };
-            let Some(latest_end) = self.buckets(level).map(Bucket::end).max() else {
-                continue;
-            };
-            let cutoff = latest_end - max_age;
-
-            let dirty_at_level = self.dirty.get(&level);
-            let has_pending_rollup =
-                |start: &DateTime<Utc>| dirty_at_level.is_some_and(|d| d.contains(start));
-
             let buckets_at_level = self
                 .buckets
                 .get_mut(&level)
                 .expect("every level is always present");
 
-            let mut any_pruned = false;
-            buckets_at_level.retain(|start, bucket| {
-                let keep = bucket.end() > cutoff || has_pending_rollup(start);
-                if !keep {
-                    any_pruned = true;
-                }
-                keep
-            });
-
-            if any_pruned {
-                self.pruned_cutoff
-                    .entry(level)
-                    .and_modify(|c| *c = (*c).max(cutoff))
-                    .or_insert(cutoff);
+            if let Some(cutoff) = level_ops::prune_level(buckets_at_level, level, max_age, |b| b) {
+                let floor = &mut self.pruned_cutoff[level as usize];
+                *floor = Some(floor.map_or(cutoff, |existing| existing.max(cutoff)));
             }
         }
     }
@@ -613,6 +727,34 @@ mod tests {
             .next()
             .unwrap();
         assert_eq!(sets[0].get::<Sum<f64>>().unwrap().value(), 3.0);
+    }
+
+    #[test]
+    fn re_dirtied_child_is_not_double_counted_after_child_pruning() {
+        let policy = Retention::new().keep(BucketLevel::Second, ChronoDuration::seconds(5));
+        let mut engine = Engine::with_retention(schema(), policy);
+        let t0 = Utc.with_ymd_and_hms(2026, 3, 15, 10, 0, 0).unwrap();
+        let t20 = t0 + ChronoDuration::seconds(20);
+
+        engine.ingest(t0, [10.0], ["a"]).unwrap();
+        engine.rollup();
+        engine.ingest(t20, [20.0], ["a"]).unwrap();
+        engine.prune();
+        engine.rollup();
+
+        // The t20 second bucket survives, was already rolled up, and now receives more data.
+        engine.ingest(t20, [5.0], ["a"]).unwrap();
+        engine.rollup();
+
+        let minute_start = BucketLevel::Minute.truncate(t0);
+        let (_, sets) = engine
+            .bucket(BucketLevel::Minute, minute_start)
+            .unwrap()
+            .groups()
+            .next()
+            .unwrap();
+        assert_eq!(sets[0].get::<Sum<f64>>().unwrap().value(), 35.0);
+        assert_eq!(sets[0].get::<Count>().unwrap().value(), 3);
     }
 
     #[test]

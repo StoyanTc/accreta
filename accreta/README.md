@@ -34,17 +34,27 @@ Raw samples are only ever folded into the finest (`Second`) buckets. Every coars
 derived *exclusively* by merging finer buckets — the engine never reprocesses raw data to
 compute a rollup, and `rollup()` is idempotent to call as often as you like.
 
-`rollup()` is also **incremental**: it only recomputes the specific coarser buckets whose
-children actually changed since the last call (new samples ingested, or a previously-rolled-up
-child updated by late data), not every bucket at every level. Calling it repeatedly with nothing
-new in between is a cheap no-op.
+`rollup()` is **fold-once**: every second bucket remembers which of its contributions have not
+been folded upward yet, and `rollup()` merges exactly those into the matching bucket of every
+coarser level, once. Cost is proportional to the *new* data, not to the size of the buckets it
+lands in, and a late sample that re-opens an already-folded second contributes only itself, so
+nothing is ever double counted. Calling it repeatedly with nothing new in between is a cheap
+no-op.
 
 ## Installation
 
 ```toml
 [dependencies]
-accreta = "0.4"
+accreta = "0.5"
 ```
+
+### Cargo features
+
+| Feature | Default | Effect |
+|---|---|---|
+| `fast-dictionary-hash` | off | Hash dimension *strings* with a fast, non-cryptographic hasher instead of SipHash. About 13% lower per-sample cost in our benchmark, but only appropriate when every dimension value comes from a trusted source: the hasher is randomly seeded yet only minimally resistant to hash-flooding attacks. |
+
+Internal maps keyed by engine-assigned integer ids always use the fast hasher, since an attacker cannot choose those keys directly.
 
 ## Quick start
 
@@ -114,9 +124,12 @@ ad-hoc queries and retention.
   set of levels, but the rollup path between them fans out rather than chaining straight
   through: `day` feeds both `week` and `month` directly, `week` never rolls up any further, and
   `month` feeds `year`. See `BucketLevel::rollup_targets` for the exact fan-out at each level.
-- **Incremental rollups** — `rollup()` tracks which buckets changed since it was last called and
-  only recomputes the coarser buckets those affect, so ingesting a steady stream of `Second`-level
-  data doesn't mean re-merging the whole bucket hierarchy on every sweep.
+- **Fold-once rollups** — `rollup()` merges only what is new since the last call, exactly once,
+  into every coarser level (no inverse operation needed, so `Min`, `Max` and `TDigest` work too).
+  Late or out-of-order data is handled the same way, with no double counting.
+- **Concurrent ingest and rollup, without locks** — `Engine::seal()` hands pending data to
+  another thread as an owned batch; a `RollupEngine` there folds it and serves immutable
+  snapshots. See [Concurrent ingestion](#concurrent-ingestion).
 - **Pluggable aggregates** — `Sum`, `Count`, `Min`, `Max`, and `TDigest` ship built
   in; you can add your own (e.g. running variance) without changing anything in the engine — see
   [Adding a custom aggregate](#adding-a-custom-aggregate) below.
@@ -132,7 +145,10 @@ ad-hoc queries and retention.
 - **Bounded memory** — an optional `Retention` policy plus an explicit `prune()` step for
   long-running ingestion, safe to configure on any level; rollups themselves never delete
   anything.
-- **No hot-path allocation** — folding a sample into an existing bucket allocates nothing.
+- **Allocation-free steady state** — `ingest` reuses internal buffers and looks groups up by
+  borrowed key, so a sample that lands in an existing dimension group allocates nothing. A new
+  group, a new dimension string or a new bucket still allocates, and `TDigest` buffers its
+  samples until it compresses.
 
 ## Adding a custom aggregate
 
@@ -211,14 +227,46 @@ time, so this behaves the same way for live ingestion and for replaying historic
 with no configured limit are left untouched. `rollup()` never deletes anything — `prune()` is
 the only place data leaves the engine.
 
-Because `rollup()` is incremental, it's now safe to configure retention on **any** level,
-including `Second`, `Minute`, `Hour`, `Day`, or `Month` — levels that feed a coarser rollup. A
-pruned bucket's contribution was already durably folded into its parent by the time it was
-pruned; nothing above it is ever recomputed from "whichever children happen to still exist", the
-way a from-scratch rebuild would. Always call `prune()` *after* `rollup()`, as in the example
-above — `prune()` also refuses to discard a bucket that hasn't been rolled up yet, as a backstop
-if the two are ever called out of order, but that backstop only delays the prune by one cycle
-rather than making the wrong order a good idea.
+It is safe to configure retention on **any** level, including `Second`, `Minute`, `Hour`,
+`Day` or `Month`. Coarser buckets are never rebuilt from their children, only merged into, so
+a pruned bucket's contribution is already part of its parents and nothing is lost when a child
+disappears. Call `prune()` after `rollup()`: a second bucket that still has unfolded data is
+never discarded, which only delays its pruning by one cycle if the order is ever reversed.
+
+Late data older than a level's retention window is not an error. It is folded into every level
+whose window still covers it, and skipped at the levels that have already moved past it. Use
+`Engine::ingest_with_outcome` to learn which case applied (`Applied`, `LateFolded` or
+`Dropped`), or `Engine::stats()` for running counts. `ingest` itself still returns
+`Result<(), IngestError>`, and errors mean malformed input only.
+
+## Concurrent ingestion
+
+An `Engine` is single-owner: ingestion takes `&mut self`, which keeps the hot path free of locks
+and atomics. To run rollups at the same time as ingestion, and to use several cores, split the
+work without sharing anything mutable:
+
+```rust,ignore
+// Ingest thread: owns the Engine.
+engine.ingest(ts, [value], [host])?;
+tx.send(engine.seal())?;                 // cheap: moves pending data, merges nothing
+
+// Rollup thread: owns the RollupEngine (built from a clone of the same Schema).
+for batch in rx {
+    rollup.apply(batch)?;                // folds each contribution into every level once
+    published.store(Arc::new(rollup.snapshot()));   // e.g. an ArcSwap
+}
+
+// Any reader thread: loads an immutable, consistent snapshot, never blocks the others.
+let snap = published.load_full();
+snap.query_range(BucketLevel::Hour, from, to, MeasureId(0))?;
+```
+
+Batches are sequence-numbered and must be applied in order; `apply` is all-or-nothing and
+reports out-of-order or foreign-schema batches as `ApplyError`. Snapshots are copy-on-write, so
+only buckets touched while a snapshot is alive are duplicated. To scale across cores, run one
+`Engine`/`RollupEngine` pair per shard and route samples by a stable hash of their series.
+Interned ids are shard-local, so combine shard results by value with
+`query_range_by_value` and `pipeline::merge_grouped_by_value`.
 
 ## Module map
 
@@ -234,7 +282,8 @@ rather than making the wrong order a good idea.
 | `measures` | `MeasureId`, `MeasureType`, `MeasureValue`, and the `MeasureNumber`/`FromValue` traits |
 | `bucket` | `BucketLevel` + `Bucket`: a time window holding an `AggregateSet` per dimension group |
 | `retention` | `Retention`: how long buckets are kept at each level |
-| `engine` | `Engine`: owns the bucket hierarchy, drives ingestion, incremental rollup, and pruning |
+| `engine` | `Engine`: owns the bucket hierarchy, drives ingestion, fold-once rollup, and pruning |
+| `pipeline` | `SealedBatch`, `RollupEngine`, `RollupSnapshot`: lock-free concurrent ingest, rollup and reads |
 
 ## Examples
 
@@ -242,6 +291,17 @@ rather than making the wrong order a good idea.
 cargo run --example basic_usage
 cargo run --example custom_aggregate
 cargo run --example tdigest_quantiles
+```
+
+Measured results, the benchmarking method and the memory model are documented in
+[`docs/performance.md`](https://github.com/StoyanTc/accreta/blob/main/docs/performance.md).
+
+Benchmarks (run with `--release`, ideally on an idle machine):
+
+```sh
+cargo run --release --example shard_scaling -- --shards 1,2,4 --reps 5   # multi-core scaling
+cargo run --release --example phase_cost                                 # single-thread cost split and allocations per sample
+cargo run --release --example hotpath_parts                              # cost of each piece of one ingest
 ```
 
 ## Testing

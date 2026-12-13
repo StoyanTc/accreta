@@ -1,6 +1,6 @@
 [package]
 name = "accreta"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.85"
 description = "A reusable mergeable-state aggregation framework for time-series rollups"
@@ -11,10 +11,17 @@ keywords = ["aggregation", "time-series", "rollup", "statistics", "metrics"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+foldhash = "0.2.0"
 thiserror = "2.0.20"
+
+[features]
+# Hash dimension strings with a fast, non-cryptographic hasher instead of SipHash. Faster, but
+# only appropriate when every dimension value comes from a trusted source.
+fast-dictionary-hash = []
 
 [dev-dependencies]
 criterion = "0.8.2"
+arc-swap = "1"
 
 [[bench]]
 name = "engine_bench"

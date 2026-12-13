@@ -6,7 +6,7 @@ use crate::DimensionId;
 use crate::aggregator::Aggregator;
 use crate::erased::{AggregateFactory, ErasedState};
 use crate::errors::SchemaError;
-use crate::measures::{MeasureDefinition, MeasureId, MeasureNumber};
+use crate::measures::{MeasureDefinition, MeasureId, MeasureNumber, MeasureValue};
 use crate::sample::Sample;
 
 /// Defines a named dimension in the schema.
@@ -31,6 +31,13 @@ pub struct Schema {
 }
 
 impl Schema {
+    /// `true` if `other` is this very schema (or a clone of it), as opposed to a schema that
+    /// merely looks the same. Buckets built from different schema instances cannot be merged.
+    pub fn same_as(&self, other: &Schema) -> bool {
+        Arc::ptr_eq(&self.measures, &other.measures)
+            && Arc::ptr_eq(&self.dimensions, &other.dimensions)
+    }
+
     /// A builder-style schema you can grow with [`SchemaBuilder::dimension`] and [`SchemaBuilder::measure`].
     pub fn builder() -> SchemaBuilder {
         SchemaBuilder::default()
@@ -301,9 +308,13 @@ impl AggregateSet {
     /// This never allocates: each aggregate's existing `Box` is updated through
     /// [`ErasedState::update_erased_in_place`] rather than replaced.
     pub fn update(&mut self, sample: &Sample) {
-        let value = sample
-            .measures
-            .get(self.measure)
+        self.update_values(sample.measures.values());
+    }
+
+    /// Fold this set's measure out of a per-measure value slice (indexed by `MeasureId`).
+    pub(crate) fn update_values(&mut self, measures: &[MeasureValue]) {
+        let value = *measures
+            .get(self.measure.index())
             .expect("sample is missing the measure");
 
         for state in self.states.iter_mut() {

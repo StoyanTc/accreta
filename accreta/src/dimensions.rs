@@ -1,5 +1,25 @@
 use std::collections::HashMap;
 
+/// `HashMap` with a fast, randomly seeded hasher, for the engine's internal hot-path maps whose
+/// keys are small integer ids that the engine itself assigns.
+///
+/// The standard library's default `SipHash` is built to withstand adversarial hash flooding
+/// and pays for it: the hash lookups of one ingested sample were about half of its cost. This
+/// hasher is keyed with a random per-map seed, but it is *not* cryptographic and its authors
+/// describe it as only minimally DoS-resistant, so it must not be used for attacker-supplied
+/// strings by default (see [`DictionaryMap`]).
+pub(crate) type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+
+/// Map used by the string dictionaries, whose keys are dimension values supplied by clients.
+///
+/// By default this is the standard `SipHash` map, which resists hash flooding by untrusted
+/// input. Enable the `fast-dictionary-hash` feature to use the faster hasher instead, which is
+/// appropriate only when every dimension value comes from a trusted source.
+#[cfg(feature = "fast-dictionary-hash")]
+pub(crate) type DictionaryMap<K, V> = FastMap<K, V>;
+#[cfg(not(feature = "fast-dictionary-hash"))]
+pub(crate) type DictionaryMap<K, V> = HashMap<K, V>;
+
 /// Identifies a dimension in the schema.
 ///
 /// Up to 64 dimensions can be represented by [`DimensionMask`].
@@ -129,7 +149,22 @@ pub struct DimensionKey {
     values: Vec<DimensionValueId>,
 }
 
+impl std::borrow::Borrow<[DimensionValueId]> for DimensionKey {
+    fn borrow(&self) -> &[DimensionValueId] {
+        // `DimensionKey`'s derived `Hash`/`Eq` hash and compare exactly its `values`, as `[T]`
+        // does, which is what `Borrow` requires.
+        &self.values
+    }
+}
+
 impl DimensionKey {
+    /// Build a key from a slice of per-dimension values.
+    pub(crate) fn from_slice(values: &[DimensionValueId]) -> Self {
+        Self {
+            values: values.to_vec(),
+        }
+    }
+
     /// Returns the values making up this key, in the order they were built
     /// (full keys are in `DimensionId` order; projected keys follow the
     /// mask's iteration order).
@@ -160,7 +195,7 @@ impl DimensionKey {
 /// One dictionary exists per dimension.
 #[derive(Debug, Clone, Default)]
 pub struct DimensionDictionary {
-    values: HashMap<String, DimensionValueId>,
+    values: DictionaryMap<String, DimensionValueId>,
     names: Vec<String>,
 }
 
@@ -190,6 +225,21 @@ impl DimensionDictionary {
     /// never allocated by this dictionary.
     pub fn resolve(&self, id: DimensionValueId) -> Option<&str> {
         self.names.get(id as usize).map(String::as_str)
+    }
+
+    /// Number of values interned so far; also the id the next new value will get.
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// `true` if no value has been interned yet.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The values with ids `from..`, in id order.
+    pub(crate) fn names_from(&self, from: usize) -> &[String] {
+        &self.names[from.min(self.names.len())..]
     }
 }
 
