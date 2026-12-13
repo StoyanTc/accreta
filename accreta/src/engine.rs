@@ -75,7 +75,7 @@ pub struct Engine {
     /// High-water mark of the retention cutoff applied by [`Engine::prune`] at each level. A
     /// contribution whose bucket at some level ends at or before that level's cutoff is not
     /// folded into that level (it would only be pruned again immediately).
-    pruned_cutoff: HashMap<BucketLevel, DateTime<Utc>>,
+    pruned_cutoff: [Option<DateTime<Utc>>; BucketLevel::ALL.len()],
     stats: IngestStats,
     /// Reused per-call buffers so a steady-state `ingest` allocates nothing.
     scratch_measures: Vec<MeasureValue>,
@@ -110,7 +110,7 @@ impl Engine {
             buckets,
             retention,
             dirty: BTreeSet::new(),
-            pruned_cutoff: HashMap::new(),
+            pruned_cutoff: [None; BucketLevel::ALL.len()],
             stats: IngestStats::default(),
             scratch_measures: Vec::new(),
             scratch_dimensions: Vec::new(),
@@ -336,14 +336,19 @@ impl Engine {
     /// `true` if folding into `level` would be pointless because the bucket containing `start`
     /// ends at or before that level's pruned cutoff.
     fn below_floor(&self, level: BucketLevel, start: DateTime<Utc>) -> bool {
-        self.pruned_cutoff
-            .get(&level)
-            .is_some_and(|cutoff| level.bucket_end(level.truncate(start)) <= *cutoff)
+        match self.pruned_cutoff[level as usize] {
+            None => false,
+            // `start` is already a second boundary here, so skip the generic truncate.
+            Some(cutoff) if level == BucketLevel::Second => level.bucket_end(start) <= cutoff,
+            Some(cutoff) => level.bucket_end(level.truncate(start)) <= cutoff,
+        }
     }
 
     /// Decide how a sample falling into the second bucket at `start` will be placed.
     fn classify(&self, start: DateTime<Utc>) -> IngestOutcome {
-        if self.pruned_cutoff.is_empty() || !self.below_floor(BucketLevel::Second, start) {
+        if self.pruned_cutoff[BucketLevel::Second as usize].is_none()
+            || !self.below_floor(BucketLevel::Second, start)
+        {
             return IngestOutcome::Applied;
         }
         let covered = BucketLevel::ALL[1..]
@@ -567,10 +572,8 @@ impl Engine {
                 .expect("every level is always present");
 
             if let Some(cutoff) = level_ops::prune_level(buckets_at_level, level, max_age, |b| b) {
-                self.pruned_cutoff
-                    .entry(level)
-                    .and_modify(|c| *c = (*c).max(cutoff))
-                    .or_insert(cutoff);
+                let floor = &mut self.pruned_cutoff[level as usize];
+                *floor = Some(floor.map_or(cutoff, |existing| existing.max(cutoff)));
             }
         }
     }

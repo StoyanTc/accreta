@@ -1,12 +1,10 @@
 //! Time windows ([`Bucket`]) organized into a fixed hierarchy of granularities
 //! ([`BucketLevel`]).
 
-use std::collections::HashMap;
-
 use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc, Weekday};
 
 use crate::aggregate_set::{AggregateSet, Schema};
-use crate::dimensions::{DimensionKey, DimensionValueId};
+use crate::dimensions::{DimensionKey, DimensionValueId, FastMap};
 use crate::measures::MeasureValue;
 use crate::sample::Sample;
 
@@ -206,7 +204,7 @@ pub struct Bucket {
     level: BucketLevel,
     start: DateTime<Utc>,
     /// The running totals: everything this bucket has ever absorbed. All read APIs expose this.
-    groups: HashMap<DimensionKey, Vec<AggregateSet>>,
+    groups: FastMap<DimensionKey, Vec<AggregateSet>>,
     /// `true` once [`Bucket::take_delta`] has been called on this bucket, or a merge made it
     /// clean. Until then every group in `groups` counts as pending.
     taken_once: bool,
@@ -215,7 +213,7 @@ pub struct Bucket {
     /// Contributions received since the last take; only used while `taken_once`. Boxed on
     /// purpose: it is `None` for nearly every bucket, and this keeps `Bucket` small.
     #[allow(clippy::box_collection)]
-    since_take: Option<Box<HashMap<DimensionKey, Vec<AggregateSet>>>>,
+    since_take: Option<Box<FastMap<DimensionKey, Vec<AggregateSet>>>>,
 }
 
 impl Bucket {
@@ -224,7 +222,7 @@ impl Bucket {
         Self {
             level,
             start,
-            groups: HashMap::new(),
+            groups: FastMap::default(),
             taken_once: false,
             awaiting_take: false,
             since_take: None,
@@ -281,7 +279,7 @@ impl Bucket {
 
     /// One hash lookup; the key is only built (and sets only allocated) for a new group.
     fn apply_sample(
-        groups: &mut HashMap<DimensionKey, Vec<AggregateSet>>,
+        groups: &mut FastMap<DimensionKey, Vec<AggregateSet>>,
         dimensions: &[DimensionValueId],
         measures: &[MeasureValue],
         schema: &Schema,

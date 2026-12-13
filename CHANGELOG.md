@@ -24,6 +24,8 @@ All notable changes to the Accreta project are documented here.
   without locks. Plus `Engine::query_range_by_value` and `pipeline::merge_grouped_by_value` for
   combining results across shards.
 - `Bucket::take_delta`/`has_pending_delta`, `Schema::same_as`, `DimensionDictionary::len`.
+- Examples `shard_scaling` (multi-core scaling), `phase_cost` (cost and allocations per phase)
+  and `hotpath_parts` (cost of each piece of one ingest).
 - `tests/rollup_consistency.rs` (randomised differential tests against a brute-force oracle,
   including retention and heavy lateness) and `tests/pipeline_concurrency.rs` (multi-threaded).
 
@@ -39,6 +41,13 @@ All notable changes to the Accreta project are documented here.
 - Range queries start at the bucket containing the range instead of scanning every bucket.
 - A wrong dimension count is rejected before anything is interned when the iterator reports an
   exact length (arrays, slices, `Vec`s).
+- Maps keyed by engine-assigned integer ids (the per-bucket group maps) now use a fast, randomly
+  seeded hasher (`foldhash`, Zlib licence) instead of SipHash, and the retention floor check on
+  every sample no longer does generic time truncation. Measured on one thread (64 groups,
+  retention on, ingest + seal + drop + prune): about 191 -> 164 ns/sample.
+- New opt-in feature `fast-dictionary-hash` also uses the fast hasher for the string
+  dictionaries (about 164 -> 140 ns/sample). It is off by default because dimension values are
+  often client-supplied and the hasher is only minimally resistant to hash flooding.
 
 ## [0.4.1] - 2026-10-14
 

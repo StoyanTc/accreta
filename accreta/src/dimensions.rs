@@ -1,5 +1,25 @@
 use std::collections::HashMap;
 
+/// `HashMap` with a fast, randomly seeded hasher, for the engine's internal hot-path maps whose
+/// keys are small integer ids that the engine itself assigns.
+///
+/// The standard library's default `SipHash` is built to withstand adversarial hash flooding
+/// and pays for it: the hash lookups of one ingested sample were about half of its cost. This
+/// hasher is keyed with a random per-map seed, but it is *not* cryptographic and its authors
+/// describe it as only minimally DoS-resistant, so it must not be used for attacker-supplied
+/// strings by default (see [`DictionaryMap`]).
+pub(crate) type FastMap<K, V> = HashMap<K, V, foldhash::fast::RandomState>;
+
+/// Map used by the string dictionaries, whose keys are dimension values supplied by clients.
+///
+/// By default this is the standard `SipHash` map, which resists hash flooding by untrusted
+/// input. Enable the `fast-dictionary-hash` feature to use the faster hasher instead, which is
+/// appropriate only when every dimension value comes from a trusted source.
+#[cfg(feature = "fast-dictionary-hash")]
+pub(crate) type DictionaryMap<K, V> = FastMap<K, V>;
+#[cfg(not(feature = "fast-dictionary-hash"))]
+pub(crate) type DictionaryMap<K, V> = HashMap<K, V>;
+
 /// Identifies a dimension in the schema.
 ///
 /// Up to 64 dimensions can be represented by [`DimensionMask`].
@@ -175,7 +195,7 @@ impl DimensionKey {
 /// One dictionary exists per dimension.
 #[derive(Debug, Clone, Default)]
 pub struct DimensionDictionary {
-    values: HashMap<String, DimensionValueId>,
+    values: DictionaryMap<String, DimensionValueId>,
     names: Vec<String>,
 }
 

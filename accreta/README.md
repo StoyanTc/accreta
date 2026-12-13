@@ -48,6 +48,14 @@ no-op.
 accreta = "0.4"
 ```
 
+### Cargo features
+
+| Feature | Default | Effect |
+|---|---|---|
+| `fast-dictionary-hash` | off | Hash dimension *strings* with a fast, non-cryptographic hasher instead of SipHash. About 13% lower per-sample cost in our benchmark, but only appropriate when every dimension value comes from a trusted source: the hasher is randomly seeded yet only minimally resistant to hash-flooding attacks. |
+
+Internal maps keyed by engine-assigned integer ids always use the fast hasher, since an attacker cannot choose those keys directly.
+
 ## Quick start
 
 ```rust
@@ -283,6 +291,14 @@ Interned ids are shard-local, so combine shard results by value with
 cargo run --example basic_usage
 cargo run --example custom_aggregate
 cargo run --example tdigest_quantiles
+```
+
+Benchmarks (run with `--release`, ideally on an idle machine):
+
+```sh
+cargo run --release --example shard_scaling -- --shards 1,2,4 --reps 5   # multi-core scaling
+cargo run --release --example phase_cost                                 # single-thread cost split and allocations per sample
+cargo run --release --example hotpath_parts                              # cost of each piece of one ingest
 ```
 
 ## Testing
