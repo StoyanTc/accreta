@@ -171,11 +171,27 @@ impl Engine {
         Ok(())
     }
 
+    /// Number of items `values` yields, without interning anything. Exact-length iterators
+    /// (arrays, slices, `Vec`s) are not consumed at all.
+    fn count_dimension_values<I>(values: I) -> usize
+    where
+        I: IntoIterator,
+    {
+        let iter = values.into_iter();
+        match iter.size_hint() {
+            (lower, Some(upper)) if lower == upper => upper,
+            _ => iter.count(),
+        }
+    }
+
     /// Validate raw dimension string values against the schema, interning each one, and write
     /// the resulting ids into `out`.
     ///
-    /// When the iterator knows its exact length (arrays, slices, `Vec`s) a wrong count is
-    /// rejected before anything is interned, so malformed input never grows the dictionaries.
+    /// Nothing is interned unless the number of values is right, so malformed input can never
+    /// grow the dictionaries. Exact-length iterators (arrays, slices, `Vec`s) are checked from
+    /// their length alone; for any other iterator the values are collected first, which costs one
+    /// allocation. Exact-length iterators must report a correct `size_hint`, as `ExactSizeIterator`
+    /// requires.
     fn fill_dimension_values<I>(
         schema: &Schema,
         dictionaries: &mut DimensionDictionaries,
@@ -192,32 +208,29 @@ impl Engine {
         out.clear();
         if let (lower, Some(upper)) = iter.size_hint()
             && lower == upper
-            && upper != expected
         {
-            return Err(IngestError::DimensionCount {
-                expected,
-                actual: upper,
-            });
-        }
-
-        // Iterators without an exact size hint are counted as they are consumed; the first
-        // `expected` values are interned, anything beyond that only bumps the count.
-        let mut seen = 0usize;
-        for value in iter {
-            if seen < expected {
-                out.push(dictionaries.get_or_insert(DimensionId(seen as u8), value.as_ref()));
+            if upper != expected {
+                return Err(IngestError::DimensionCount {
+                    expected,
+                    actual: upper,
+                });
             }
-            seen += 1;
+            for (index, value) in iter.enumerate() {
+                out.push(dictionaries.get_or_insert(DimensionId(index as u8), value.as_ref()));
+            }
+            return Ok(());
         }
 
-        if seen != expected {
-            out.clear();
+        let items: Vec<I::Item> = iter.collect();
+        if items.len() != expected {
             return Err(IngestError::DimensionCount {
                 expected,
-                actual: seen,
+                actual: items.len(),
             });
         }
-
+        for (index, value) in items.iter().enumerate() {
+            out.push(dictionaries.get_or_insert(DimensionId(index as u8), value.as_ref()));
+        }
         Ok(())
     }
 
@@ -296,22 +309,33 @@ impl Engine {
         D::Item: AsRef<str>,
     {
         Self::fill_measure_values(&self.schema, measures, measure_buf)?;
+
+        let start = BucketLevel::Second.truncate(timestamp);
+        let outcome = self.classify(start);
+        if outcome == IngestOutcome::Dropped {
+            // The sample is discarded, so it must not leave anything behind. Still check its
+            // shape, so that malformed input is an error whatever its age, but intern nothing:
+            // otherwise stale samples with unbounded identifiers would grow the dictionaries
+            // forever.
+            let expected = self.schema.dimension_count();
+            let actual = Self::count_dimension_values(dimensions);
+            if actual != expected {
+                return Err(IngestError::DimensionCount { expected, actual });
+            }
+            self.stats.dropped += 1;
+            return Ok(outcome);
+        }
+
         Self::fill_dimension_values(
             &self.schema,
             &mut self.dictionaries,
             dimensions,
             dimension_buf,
         )?;
-
-        let start = BucketLevel::Second.truncate(timestamp);
-        let outcome = self.classify(start);
         match outcome {
             IngestOutcome::Applied => self.stats.applied += 1,
             IngestOutcome::LateFolded => self.stats.late_folded += 1,
-            IngestOutcome::Dropped => {
-                self.stats.dropped += 1;
-                return Ok(outcome);
-            }
+            IngestOutcome::Dropped => unreachable!("handled above"),
         }
 
         let second_buckets = self
@@ -755,6 +779,118 @@ mod tests {
             .unwrap();
         assert_eq!(sets[0].get::<Sum<f64>>().unwrap().value(), 35.0);
         assert_eq!(sets[0].get::<Count>().unwrap().value(), 3);
+    }
+
+    /// An engine in which a sample at `old` is older than the retention window of *every*
+    /// level, so ingesting it yields `IngestOutcome::Dropped`.
+    fn engine_that_drops_samples_older_than_2020() -> (Engine, DateTime<Utc>) {
+        let retention = Retention::new()
+            .keep(BucketLevel::Second, ChronoDuration::seconds(10))
+            .keep(BucketLevel::Minute, ChronoDuration::minutes(10))
+            .keep(BucketLevel::Hour, ChronoDuration::hours(2))
+            .keep(BucketLevel::Day, ChronoDuration::days(2))
+            .keep(BucketLevel::Week, ChronoDuration::weeks(2))
+            .keep(BucketLevel::Month, ChronoDuration::days(60))
+            .keep(BucketLevel::Year, ChronoDuration::days(365));
+        let mut engine = Engine::with_retention(schema(), retention);
+        let old = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
+        let new = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+
+        // Create buckets at every level, move far into the future, and prune them all away so
+        // that every level has a retention floor above `old`.
+        engine.ingest(old, [1.0], ["seed-old"]).unwrap();
+        engine.rollup();
+        engine.ingest(new, [1.0], ["seed-new"]).unwrap();
+        engine.rollup();
+        engine.prune();
+        (engine, old)
+    }
+
+    fn interned_values(engine: &Engine) -> usize {
+        engine.dictionaries.dictionaries[0].len()
+    }
+
+    #[test]
+    fn dropped_samples_do_not_intern_dimension_strings() {
+        let (mut engine, old) = engine_that_drops_samples_older_than_2020();
+        let before = interned_values(&engine);
+
+        for customer in 0..1000 {
+            let outcome = engine
+                .ingest_with_outcome(old, [1.0], [format!("customer-{customer}")])
+                .unwrap();
+            assert_eq!(outcome, IngestOutcome::Dropped);
+        }
+
+        assert_eq!(
+            interned_values(&engine),
+            before,
+            "dropped samples grew the dictionary"
+        );
+        assert_eq!(engine.stats().dropped, 1000);
+    }
+
+    #[test]
+    fn dropped_samples_are_still_validated() {
+        let (mut engine, old) = engine_that_drops_samples_older_than_2020();
+        let before = interned_values(&engine);
+
+        // Wrong dimension count and wrong measure count are errors even for a stale sample.
+        assert!(matches!(
+            engine.ingest(old, [1.0], ["a", "b"]),
+            Err(IngestError::DimensionCount {
+                expected: 1,
+                actual: 2
+            })
+        ));
+        assert!(matches!(
+            engine.ingest(old, [1.0], Vec::<&str>::new()),
+            Err(IngestError::DimensionCount {
+                expected: 1,
+                actual: 0
+            })
+        ));
+        assert!(matches!(
+            engine.ingest(old, [1.0, 2.0], ["a"]),
+            Err(IngestError::MeasureCount { .. })
+        ));
+        assert_eq!(interned_values(&engine), before);
+        assert_eq!(engine.stats().dropped, 0, "errors are not counted as drops");
+    }
+
+    #[test]
+    fn malformed_dimension_counts_do_not_intern_anything() {
+        let mut engine = Engine::new(schema());
+        let t = Utc.with_ymd_and_hms(2026, 3, 15, 10, 0, 0).unwrap();
+
+        // `filter` hides the length, so the engine cannot reject the sample from the size hint.
+        let too_many = ["x", "y"].into_iter().filter(|_| true);
+        assert!(matches!(
+            engine.ingest(t, [1.0], too_many),
+            Err(IngestError::DimensionCount {
+                expected: 1,
+                actual: 2
+            })
+        ));
+        let too_few = Vec::<&str>::new().into_iter().filter(|_| true);
+        assert!(matches!(
+            engine.ingest(t, [1.0], too_few),
+            Err(IngestError::DimensionCount {
+                expected: 1,
+                actual: 0
+            })
+        ));
+        assert_eq!(
+            interned_values(&engine),
+            0,
+            "a rejected sample grew the dictionary"
+        );
+
+        // A well-formed sample through the same kind of iterator still works.
+        engine
+            .ingest(t, [1.0], ["only"].into_iter().filter(|_| true))
+            .unwrap();
+        assert_eq!(interned_values(&engine), 1);
     }
 
     #[test]
