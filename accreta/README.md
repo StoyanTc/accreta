@@ -45,7 +45,7 @@ no-op.
 
 ```toml
 [dependencies]
-accreta = "0.5"
+accreta = "0.6"
 ```
 
 ### Cargo features
@@ -140,6 +140,10 @@ ad-hoc queries and retention.
 - **Dimension-based grouping** — up to 64 dimensions per schema. Every bucket stores the *full*
   dimension key, so you can query any `GROUP BY` combination later without precomputing every
   possible projection up front.
+- **Explicit schema identity** — `Schema::same_instance` asks whether two schemas share the same
+  allocation; `Schema::is_compatible_with` asks whether two independently built schemas define the
+  same dimensions, measures and aggregates. See
+  [Schema identity and compatibility](#schema-identity-and-compatibility).
 - **Type-safe measures** — `i64`, `u64`, and `f64` measure values are checked against the schema
   when you ingest them.
 - **Bounded memory** — an optional `Retention` policy plus an explicit `prune()` step for
@@ -164,6 +168,7 @@ struct Variance<T> { /* ... */ }
 impl<T> Monoid for Variance<T> { /* identity() + merge() */ }
 impl<T> Aggregator for Variance<T> {
     const NAME: &'static str = "variance";
+    const VERSION: u32 = 1; // optional, defaults to 1; bump when results change
     type Input = T;
     fn update(&self, sample: T) -> Self { /* ... */ }
 }
@@ -174,6 +179,24 @@ builder.measure("visits").with_any::<Count>().with::<Variance<f64>>();
 `examples/custom_aggregate.rs` works through a complete, numerically stable running-variance
 implementation using Welford's algorithm and its parallel-merge variant, including a worked
 example that verifies the merge path and the single-update path agree.
+
+## Schema identity and compatibility
+
+Two schemas can be related in three different ways, and `Schema` keeps them apart:
+
+| Question | Method | Meaning |
+|---|---|---|
+| Same allocation? | `same_instance` (`same_as` is an alias) | Both share the same underlying definitions, e.g. a clone. Fast pointer check; this is what `RollupEngine::apply` uses. |
+| Same definitions? | `is_compatible_with` | Dimensions, measures and aggregates match in count, order, names, types, aggregate `NAME`, `VERSION` and concrete type. Works for schemas built independently. |
+
+Dimension dictionary contents are deliberately not part of compatibility: dictionary ids are
+local to the state that accumulated them. Time-period semantics belong to the engine and
+retention configuration, not to `Schema`. A custom aggregate should bump `Aggregator::VERSION`
+whenever a change alters its results or makes its states unmergeable with the previous version.
+
+The design background and the planned sharding work (worker-local dictionaries, dictionary
+remapping, a stable `SchemaId`) are described in
+[`docs/schema-identity-and-sharding.md`](https://github.com/StoyanTc/accreta/blob/main/docs/schema-identity-and-sharding.md).
 
 ## Approximate quantiles with TDigest
 
@@ -279,7 +302,7 @@ Interned ids are shard-local, so combine shard results by value with
 | `aggregator` | The `Aggregator` trait: how one sample folds into a state |
 | `erased` | Type-erasure so heterogeneous aggregates can share a collection |
 | `aggregates` | Built-in aggregates: `Sum`, `Count`, `Min`, `Max`, `TDigest` |
-| `aggregate_set` | `Schema` + `AggregateSet`: a named collection of states |
+| `aggregate_set` | `Schema` (with identity and compatibility checks) + `AggregateSet`: a named collection of states |
 | `dimensions` | `DimensionId`, `DimensionMask`, `DimensionKey`, and their dictionaries |
 | `measures` | `MeasureId`, `MeasureType`, `MeasureValue`, and the `MeasureNumber`/`FromValue` traits |
 | `bucket` | `BucketLevel` + `Bucket`: a time window holding an `AggregateSet` per dimension group |

@@ -4,6 +4,35 @@ All notable changes to the Accreta project are documented here.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+### Core (`accreta`)
+
+#### Added
+
+- **Explicit schema identity and compatibility** (phase 1 of `docs/schema-identity-and-sharding.md`).
+  `Schema::same_instance` names the existing pointer-identity check, and
+  `Schema::is_compatible_with` reports whether two independently built schemas define the same
+  dimensions, measures and aggregates. `Schema::same_as` keeps its meaning (instance identity)
+  and the pipeline still uses it. Dictionary contents are not part of compatibility.
+- `Aggregator::VERSION` (default `1`) and `AggregateFactory::version` /
+  `AggregateFactory::is_compatible_with`. Bump `VERSION` when an aggregate's results change.
+
+### Bindings
+
+Updated to `0.3.4`. Bump the pinned `accreta` version to `0.6.0`. No binding source changes; the new
+schema compatibility API is not exposed through the bindings.
+
+### Metrics (`accreta-metrics`)
+
+Released as `0.3.4`.
+
+#### Changed
+
+- Updated the `accreta` dependency to `0.6.0`. No changes to the HTTP API.
+
+---
+
 ## [0.5.1] - 2026-12-13
 
 ### Core (`accreta`)

@@ -17,6 +17,14 @@ where
     /// The name this aggregate is registered and looked up under.
     const NAME: &'static str;
 
+    /// The version of this aggregate's semantics.
+    ///
+    /// Two schemas are only [compatible](crate::aggregate_set::Schema::is_compatible_with) if
+    /// every aggregate agrees on both [`NAME`](Self::NAME) and `VERSION`. Bump it whenever a
+    /// change to the aggregate alters the results it produces from the same input, or makes its
+    /// states unmergeable with states produced by the previous version. Defaults to `1`.
+    const VERSION: u32 = 1;
+
     /// Fold one raw measure value into this state.
     fn update(&self, value: Self::Input) -> Self
     where

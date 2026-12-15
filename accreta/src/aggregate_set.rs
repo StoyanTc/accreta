@@ -31,11 +31,62 @@ pub struct Schema {
 }
 
 impl Schema {
-    /// `true` if `other` is this very schema (or a clone of it), as opposed to a schema that
-    /// merely looks the same. Buckets built from different schema instances cannot be merged.
-    pub fn same_as(&self, other: &Schema) -> bool {
+    /// `true` if `other` is this very schema (or a clone of it): both share the same underlying
+    /// allocations. This is a fast *instance identity* check, and it is the check the pipeline
+    /// uses today.
+    ///
+    /// Two schemas built independently from identical definitions are **not** the same
+    /// instance. Use [`is_compatible_with`](Self::is_compatible_with) to ask whether two
+    /// schemas are interchangeable by definition.
+    pub fn same_instance(&self, other: &Schema) -> bool {
         Arc::ptr_eq(&self.measures, &other.measures)
             && Arc::ptr_eq(&self.dimensions, &other.dimensions)
+    }
+
+    /// Alias of [`same_instance`](Self::same_instance), kept with its existing meaning.
+    pub fn same_as(&self, other: &Schema) -> bool {
+        self.same_instance(other)
+    }
+
+    /// `true` if `other` defines the same aggregation semantics as this schema, even when it was
+    /// constructed independently (*semantic compatibility*).
+    ///
+    /// Pointer identity is used as a fast path. Otherwise the definitions are compared:
+    ///
+    /// - dimensions: count, order and names (a dimension's id is its position);
+    /// - measures: count, order, names and numeric types;
+    /// - aggregates of each measure: count, order, name, [`Aggregator::VERSION`] and concrete
+    ///   type.
+    ///
+    /// Dictionary contents are *not* part of schema compatibility: dictionary ids are local to
+    /// the state that accumulated them. Time-period and calendar semantics live in the engine
+    /// and retention configuration, not in `Schema`, and are not covered here.
+    pub fn is_compatible_with(&self, other: &Schema) -> bool {
+        if self.same_instance(other) {
+            return true;
+        }
+
+        self.dimensions.len() == other.dimensions.len()
+            && self.measures.len() == other.measures.len()
+            && self
+                .dimensions
+                .iter()
+                .zip(other.dimensions.iter())
+                .all(|(a, b)| a.id == b.id && a.name == b.name)
+            && self
+                .measures
+                .iter()
+                .zip(other.measures.iter())
+                .all(|(a, b)| {
+                    a.id == b.id
+                        && a.name == b.name
+                        && a.data_type == b.data_type
+                        && a.factories.len() == b.factories.len()
+                        && a.factories
+                            .iter()
+                            .zip(b.factories.iter())
+                            .all(|(x, y)| x.is_compatible_with(y))
+                })
     }
 
     /// A builder-style schema you can grow with [`SchemaBuilder::dimension`] and [`SchemaBuilder::measure`].
