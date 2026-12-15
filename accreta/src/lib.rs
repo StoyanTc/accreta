@@ -140,6 +140,7 @@ pub mod monoid;
 pub mod pipeline;
 pub mod retention;
 pub mod sample;
+pub(crate) mod time_map;
 
 pub use aggregate_set::{AggregateSet, Schema, SchemaBuilder};
 pub use aggregator::Aggregator;

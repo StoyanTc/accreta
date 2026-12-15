@@ -4,6 +4,56 @@ All notable changes to the Accreta project are documented here.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-13
+
+### Core (`accreta`)
+
+#### Fixed
+
+- **Dropped and malformed samples no longer grow the dimension dictionaries.** Dimension strings
+  were interned before the engine decided that a sample was older than every retention window
+  (and so discarded it), and, for iterators that do not report an exact length, before the
+  number of dimensions was checked. Stale or malformed samples carrying unbounded identifiers
+  therefore made the dictionaries grow forever although nothing was stored. A sample that will be
+  dropped is now classified first; its shape is still validated, but nothing is interned.
+  Exact-length iterators (arrays, slices, `Vec`s) are unchanged and allocation-free; other
+  iterators are collected and counted before any value is interned. Ingest of a sample that is
+  stored is about 4 ns slower in a whole-ingest microbenchmark (5-6%) and unchanged in the
+  end-to-end ingest, seal and prune cycle.
+
+#### Changed
+
+- **`RollupEngine::snapshot()` and cloning a `RollupSnapshot` are now O(1) per level** instead of
+  O(number of buckets). Each level is a persistent B+tree that snapshots share, and a write copies
+  only the tree nodes on its path (at most 32 entries each) while a snapshot still shares them.
+  No API change. Measured with 305,092 buckets: 10.6 ms -> 0.1 us. Plain apply speed is unchanged.
+- The cost that remains while a snapshot is alive is now documented with measurements. The first
+  apply after a snapshot is taken copies the open bucket of each of the six coarser levels with all
+  of its groups (about 1.6 KB per group), which makes that apply about 1.5-1.65x slower at
+  1,000-65,000 groups. It is paid on the thread that owns the `RollupEngine`, once per snapshot that
+  is alive at the time of an apply, and it is inherent to isolating readers from aggregates that keep
+  changing. Take snapshots at a modest rate and drop them when readers are done. The earlier
+  descriptions of snapshots as "cheap" were too optimistic.
+
+#### Added
+
+- Example `snapshot_cost`.
+
+### Bindings
+
+Updated to `0.3.3`. Bump the pinned `accreta` version to `0.5.1`. No binding source changes.
+The bindings embed the core, so rebuild them to pick up the fix.
+
+### Metrics (`accreta-metrics`)
+
+Released as `0.3.3`.
+
+#### Changed
+
+- Updated the `accreta` dependency to `0.5.1`. No changes to the HTTP API.
+
+---
+
 ## [0.5.0] - 2026-12-13
 
 ### Core (`accreta`)
@@ -50,6 +100,13 @@ All notable changes to the Accreta project are documented here.
 - New opt-in feature `fast-dictionary-hash` also uses the fast hasher for the string
   dictionaries (about 164 -> 140 ns/sample). It is off by default because dimension values are
   often client-supplied and the hasher is only minimally resistant to hash flooding.
+
+#### Known issue
+
+- Samples older than every level's retention window, and samples with the wrong number of
+  dimensions passed as an iterator without an exact length, still interned their dimension
+  strings before being discarded or rejected, so the dictionaries could grow without limit.
+  Fixed in `0.5.1`.
 
 ### Bindings
 

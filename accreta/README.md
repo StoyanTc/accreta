@@ -262,8 +262,10 @@ snap.query_range(BucketLevel::Hour, from, to, MeasureId(0))?;
 ```
 
 Batches are sequence-numbered and must be applied in order; `apply` is all-or-nothing and
-reports out-of-order or foreign-schema batches as `ApplyError`. Snapshots are copy-on-write, so
-only buckets touched while a snapshot is alive are duplicated. To scale across cores, run one
+reports out-of-order or foreign-schema batches as `ApplyError`. Taking a snapshot is O(1) however
+many buckets are stored. Sharing is copy-on-write: while a snapshot is alive, the next `apply` copies
+the open buckets it changes (about 1.5x the cost of an apply, measured at 1,000-65,000 groups), so take
+snapshots at a modest rate and drop them when done. To scale across cores, run one
 `Engine`/`RollupEngine` pair per shard and route samples by a stable hash of their series.
 Interned ids are shard-local, so combine shard results by value with
 `query_range_by_value` and `pipeline::merge_grouped_by_value`.
@@ -302,6 +304,8 @@ Benchmarks (run with `--release`, ideally on an idle machine):
 cargo run --release --example shard_scaling -- --shards 1,2,4 --reps 5   # multi-core scaling
 cargo run --release --example phase_cost                                 # single-thread cost split and allocations per sample
 cargo run --release --example hotpath_parts                              # cost of each piece of one ingest
+cargo run --release --example memory_profile                            # memory model
+cargo run --release --example snapshot_cost                              # snapshot and copy-on-write cost
 ```
 
 ## Testing

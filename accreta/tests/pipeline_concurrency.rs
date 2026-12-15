@@ -231,6 +231,128 @@ fn snapshots_are_isolated_from_later_applies() {
     assert_eq!(sum, 12.0);
 }
 
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+fn retention() -> Retention {
+    Retention::new()
+        .keep(BucketLevel::Second, Duration::seconds(45))
+        .keep(BucketLevel::Minute, Duration::minutes(10))
+        .keep(BucketLevel::Hour, Duration::hours(3))
+        .keep(BucketLevel::Day, Duration::days(2))
+}
+
+/// One random operation script shared by every engine in a test: `(kind, timestamp, host, value)`.
+fn script(seed: u64, steps: usize) -> Vec<(u64, DateTime<Utc>, &'static str, f64)> {
+    let hosts = ["a", "b", "c", "d"];
+    let mut rng = Rng::new(seed);
+    let mut front = t0();
+    (0..steps)
+        .map(|_| {
+            let kind = rng.next() % 10;
+            front += Duration::seconds((rng.next() % 90) as i64);
+            let late = match rng.next() % 10 {
+                0..=5 => 0,
+                6..=8 => (rng.next() % 120) as i64,
+                _ => (rng.next() % (6 * 3600)) as i64,
+            };
+            let host = hosts[(rng.next() % 4) as usize];
+            let value = (rng.next() % 200) as f64 - 100.0;
+            (kind, front - Duration::seconds(late), host, value)
+        })
+        .collect()
+}
+
+#[test]
+fn retention_on_the_rollup_engine_matches_the_in_place_engine() {
+    for seed in 0..40 {
+        let mut local = Engine::with_retention(schema(), retention());
+        let mut sealed = Engine::with_retention(schema(), retention());
+        let mut rollup = RollupEngine::with_retention(sealed.schema().clone(), retention());
+
+        for (kind, ts, host, value) in script(seed, 700) {
+            match kind {
+                0..=6 => {
+                    local.ingest(ts, [value], [host]).unwrap();
+                    sealed.ingest(ts, [value], [host]).unwrap();
+                }
+                7..=8 => {
+                    local.rollup();
+                    rollup.apply(sealed.seal()).unwrap();
+                }
+                _ => {
+                    local.prune();
+                    sealed.prune();
+                    rollup.prune();
+                }
+            }
+        }
+        local.rollup();
+        rollup.apply(sealed.seal()).unwrap();
+        local.prune();
+        rollup.prune();
+
+        assert_eq!(state_of(&rollup), engine_state(&local), "seed {seed}");
+    }
+}
+
+#[test]
+fn snapshots_held_at_random_times_never_change_and_never_affect_the_result() {
+    for seed in 0..40 {
+        let mut source = Engine::with_retention(schema(), retention());
+        let mut with_snapshots = RollupEngine::with_retention(source.schema().clone(), retention());
+        let mut without = RollupEngine::with_retention(source.schema().clone(), retention());
+        let mut held: Vec<(RollupSnapshot, BTreeMap<Key, Stats>)> = Vec::new();
+        let mut rng = Rng::new(seed + 1000);
+
+        for (kind, ts, host, value) in script(seed, 700) {
+            match kind {
+                0..=6 => source.ingest(ts, [value], [host]).unwrap(),
+                7..=8 => {
+                    let batch = source.seal();
+                    if rng.next() % 3 == 0 {
+                        let snapshot = with_snapshots.snapshot();
+                        let state = state_of(&snapshot);
+                        held.push((snapshot, state));
+                        if held.len() > 6 {
+                            held.remove((rng.next() % 6) as usize);
+                        }
+                    }
+                    without.apply(batch.clone()).unwrap();
+                    with_snapshots.apply(batch).unwrap();
+                }
+                _ => {
+                    without.prune();
+                    with_snapshots.prune();
+                }
+            }
+        }
+        let batch = source.seal();
+        without.apply(batch.clone()).unwrap();
+        with_snapshots.apply(batch).unwrap();
+
+        assert_eq!(state_of(&with_snapshots), state_of(&without), "seed {seed}");
+        for (snapshot, recorded) in &held {
+            assert_eq!(
+                &state_of(snapshot),
+                recorded,
+                "seed {seed}: a snapshot changed"
+            );
+        }
+    }
+}
+
 #[test]
 fn late_data_is_not_double_counted_across_seals() {
     let mut engine = Engine::new(schema());
