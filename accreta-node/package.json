@@ -1,6 +1,6 @@
 {
   "name": "accreta-node",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "Node.js bindings for accreta, a mergeable-state aggregation engine with hierarchical time-series rollups",
   "main": "index.js",
   "types": "index.d.ts",

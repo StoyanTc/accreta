@@ -1,6 +1,6 @@
 # Performance and memory
 
-Measured in December 2026 on accreta 0.5.0 (see the [CHANGELOG](../CHANGELOG.md)). The numbers are indicative, not guarantees: they come from two
+Measured in December 2026 on accreta 0.5.1 (see the [CHANGELOG](../CHANGELOG.md)). The numbers are indicative, not guarantees: they come from two
 specific machines and a synthetic workload (see [Limits of this data](#limits-of-this-data)).
 
 ## Summary
@@ -125,6 +125,41 @@ affect the comparisons above, because all variants in an `--ab` run share one bi
 Explanations we believe but did not test: the efficiency gap to ideal at 4 threads is mostly the
 CPU lowering its clock when all cores are busy (a laptop part), plus shared cache.
 
+## Snapshots
+
+`RollupEngine::snapshot()` returns an immutable view that readers can hold without blocking the
+folder. Measured with `snapshot_cost` (one thread, four aggregates, Linux).
+
+**Taking a snapshot is O(1).** Until 0.5.0 the level maps were `BTreeMap`s and taking a snapshot
+cloned them, which is O(number of buckets). Since 0.5.1 each level is a persistent tree that
+snapshots share:
+
+| Buckets held (no retention) | 0.5.0 | 0.5.1 |
+|---|---|---|
+| 1,022 | 9.3 us | 0.1 us |
+| 10,174 | 172 us | 0.1 us |
+| 87,868 | 2.38 ms | 0.1 us |
+| 305,092 | 10.6 ms | 0.1 us |
+
+**Writing while a snapshot is alive is not free, and cannot be made free.** The buckets that
+change on every apply are the open buckets of the six coarser levels. A snapshot that still
+shares them forces the next apply to copy each of them first, so the cost is proportional to the
+number of *groups*, not to the size of the batch. One apply of one second of data:
+
+| Groups | Apply, no snapshot alive | Apply, snapshot alive | Ratio |
+|---|---|---|---|
+| 64 | 21 us | 64 us | 3.0x (43 us absolute) |
+| 1,024 | 0.78 ms | 1.29 ms | 1.65x |
+| 8,192 | 11.5 ms | 18.5 ms | 1.61x |
+| 65,536 | 141 ms | 211 ms | 1.50x |
+
+The cost is paid once per snapshot that is alive at the time of an apply, not once per apply.
+It is inherent to isolating readers from aggregates that keep changing: if every group changes
+every second, a snapshot has to keep the old values somewhere. A different design could make
+the cost proportional to the groups that *changed* since the snapshot (for example per-group
+structural sharing), which helps when most groups are idle in a given second but not when they
+all report every second.
+
 ## Memory
 
 From `memory_profile` (Linux, requested bytes; real memory measured at 1.58x the requested bytes
@@ -154,10 +189,11 @@ Observations:
   (a little more than the seal interval).
 - **A sealed batch costs about the same as the data it carries** (336 KB for 20 s x 64 groups) and
   lives until it is applied. Keep the channel between the engine and the rollup bounded.
-- **A live snapshot costs about 1.6 KB per group per apply** while it exists: the six coarser
-  levels are copy-on-write at bucket granularity (1.58 KB per group at 64 groups, 1.57 KB at
-  8,192). Taking a snapshot is cheap (150 KB for a rollup holding 3,600 second buckets), but at
-  high cardinality publish snapshots at a low frequency.
+- **A live snapshot costs about 1.6 KB per group, once per snapshot.** The six coarser levels are
+  copy-on-write at bucket granularity: the first apply after a snapshot is taken copies the open
+  bucket of each of them, with all of its groups (1.58 KB per group at 64 groups, 1.57 KB at
+  8,192). Later applies write in place again, and a snapshot dropped before the next apply costs
+  nothing. See [Snapshots](#snapshots) for the time cost.
 - **Dictionaries never evict.** Unbounded dimension values (for example request ids) grow memory
   without limit. Cap the cardinality of such dimensions.
 
@@ -166,7 +202,9 @@ Observations:
 - Use one worker per **physical** core and put appliers on the SMT siblings.
 - Prune the engine's `Second` level aggressively once batches are sealed.
 - Bound the channel between engine and rollup.
-- Prefer `RollupEngine::snapshot` at a modest rate, not per batch, when there are many groups.
+- Take `RollupEngine` snapshots at a modest rate (every few applies or less) and drop them when
+  readers are done. Taking one is O(1); keeping one alive makes the next apply copy the open
+  buckets (about 1.5x the cost of an apply).
 - Keep `TDigest` on coarser periods or on measures with few groups.
 - Enable `fast-dictionary-hash` only for trusted dimension values.
 
@@ -198,6 +236,9 @@ cargo run --release --example hotpath_parts
 
 # Memory model
 cargo run --release --example memory_profile
+
+# Snapshot cost
+cargo run --release --example snapshot_cost
 
 # Correctness under concurrency (not performance, but part of the same story)
 cargo test --release --test rollup_consistency --test pipeline_concurrency --test memory_footprint

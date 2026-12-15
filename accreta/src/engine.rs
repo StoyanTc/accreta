@@ -44,7 +44,7 @@ pub struct IngestStats {
 /// `Engine` owns one [`Bucket`] map per [`BucketLevel`]. Raw samples are only ever folded into
 /// [`BucketLevel::Second`] buckets (via [`Engine::ingest`]); every coarser level is derived
 /// exclusively by [`Engine::rollup`], which merges aggregate *states* upward, never touching a
-/// [`Sample`] again.
+/// [`Sample`](crate::sample::Sample) again.
 ///
 /// # Fold-once rollups
 ///
