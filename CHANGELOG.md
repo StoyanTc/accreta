@@ -15,8 +15,22 @@ All notable changes to the Accreta project are documented here.
   `Schema::is_compatible_with` reports whether two independently built schemas define the same
   dimensions, measures and aggregates. `Schema::same_as` keeps its meaning (instance identity)
   and the pipeline still uses it. Dictionary contents are not part of compatibility.
+- **Engine source binding** (phase 2 of the same document). Every `Engine` now stamps its batches
+  with a `SourceId`, and a `RollupEngine` binds to the source of the first batch it applies
+  (`RollupEngine::source`, `SealedBatch::source`). Dimension ids are local to an engine's
+  dictionaries, so a `RollupEngine` that was handed a batch from a *different* engine used to
+  accept it whenever the sequence and dictionary lengths happened to line up, and then resolved
+  that engine's ids against the wrong dictionary. It is now rejected with
+  `ApplyError::SourceMismatch`. A cloned `Engine` is a new source.
 - `Aggregator::VERSION` (default `1`) and `AggregateFactory::version` /
   `AggregateFactory::is_compatible_with`. Bump `VERSION` when an aggregate's results change.
+
+#### Changed
+
+- `ApplyError` has a new variant, `SourceMismatch`; exhaustive matches on it need an extra arm.
+- A `RollupEngine` fed by one engine no longer accepts batches from another. Use one
+  `RollupEngine` per engine and combine results by value
+  (`RollupSnapshot::query_range_by_value`, `merge_grouped_by_value`).
 
 ### Bindings
 

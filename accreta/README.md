@@ -194,6 +194,12 @@ local to the state that accumulated them. Time-period semantics belong to the en
 retention configuration, not to `Schema`. A custom aggregate should bump `Aggregator::VERSION`
 whenever a change alters its results or makes its states unmergeable with the previous version.
 
+Dimension value ids are local to the `Engine` that issued them, so a `RollupEngine` folds
+batches from exactly one engine: it binds to the `SourceId` of the first batch it applies and
+returns `ApplyError::SourceMismatch` for batches from any other engine, even one built from the
+same schema. To use several cores, run one `Engine`/`RollupEngine` pair per shard and combine the
+results by value.
+
 The design background and the planned sharding work (worker-local dictionaries, dictionary
 remapping, a stable `SchemaId`) are described in
 [`docs/schema-identity-and-sharding.md`](https://github.com/StoyanTc/accreta/blob/main/docs/schema-identity-and-sharding.md).

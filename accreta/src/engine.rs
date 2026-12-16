@@ -10,7 +10,7 @@ use crate::dimensions::{DimensionDictionaries, DimensionKey, DimensionMask};
 use crate::errors::{IngestError, SchemaError};
 use crate::level_ops;
 use crate::measures::{MeasureId, MeasureValue};
-use crate::pipeline::{DictionaryUpdate, SealedBatch};
+use crate::pipeline::{DictionaryUpdate, EngineSource, SealedBatch};
 use crate::retention::Retention;
 use crate::{DimensionId, DimensionValueId};
 
@@ -84,6 +84,8 @@ pub struct Engine {
     dictionary_exported: Vec<usize>,
     /// Sequence number of the next [`SealedBatch`].
     next_seal_seq: u64,
+    /// Identifies this engine's dictionaries on the batches it seals. A clone gets a new one.
+    source: EngineSource,
 }
 
 impl Engine {
@@ -116,6 +118,7 @@ impl Engine {
             scratch_dimensions: Vec::new(),
             dictionary_exported: vec![0; schema_dimension_count],
             next_seal_seq: 0,
+            source: EngineSource::new(),
         }
     }
 
@@ -466,6 +469,7 @@ impl Engine {
         let seq = self.next_seal_seq;
         self.next_seal_seq += 1;
         SealedBatch {
+            source: self.source.id(),
             seq,
             schema: self.schema.clone(),
             deltas,

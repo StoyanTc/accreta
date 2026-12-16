@@ -152,7 +152,7 @@ pub use dimensions::{
 pub use engine::{Engine, IngestOutcome, IngestStats};
 pub use monoid::Monoid;
 pub use pipeline::{
-    ApplyError, ApplyReport, RollupEngine, RollupSnapshot, RollupStats, SealedBatch,
+    ApplyError, ApplyReport, RollupEngine, RollupSnapshot, RollupStats, SealedBatch, SourceId,
 };
 pub use retention::Retention;
 pub use sample::Sample;
