@@ -213,3 +213,13 @@ Keep the architecture deliberately simple: Accreta Core defines aggregation sema
 **Most important architectural boundary: **Do not couple schema identity to dictionary identity. They represent different things and have different lifecycles.
 
 This is an architectural proposal, not yet a mandate to refactor. Before implementation, inspect the current Schema, DictView, AggregateSet and pipeline ownership/merge paths. The objective is to establish sound contracts with the smallest necessary changes.
+
+# **Implementation status**
+
+| **Phase** | **Status** |
+| - | - |
+| **1** Schema identity and compatibility | Done in 0.6.0: `Schema::same_instance`, `Schema::is_compatible_with`, `Aggregator::VERSION`. |
+| **2** Ownership of definitions and dictionaries | Done in 0.6.0: schema definitions are shared and immutable; dictionaries belong to the `Engine` that issued the ids, and a `RollupEngine` is bound to one source (`SourceId`, `ApplyError::SourceMismatch`). |
+| **3** Stable `SchemaId` | Done in 0.6.0: `Schema::id`, `Schema::descriptor`, `Aggregator::canonical_config`. |
+| **4** Dictionary remapping | Planned for 0.7.0, together with phase 5 tests. |
+| **5 to 7** | Not started. Phase 7 belongs to the runtime. |

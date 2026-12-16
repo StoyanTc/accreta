@@ -169,6 +169,7 @@ impl<T> Monoid for Variance<T> { /* identity() + merge() */ }
 impl<T> Aggregator for Variance<T> {
     const NAME: &'static str = "variance";
     const VERSION: u32 = 1; // optional, defaults to 1; bump when results change
+    // Optionally override `canonical_config()` for settings that change results.
     type Input = T;
     fn update(&self, sample: T) -> Self { /* ... */ }
 }
@@ -187,12 +188,20 @@ Two schemas can be related in three different ways, and `Schema` keeps them apar
 | Question | Method | Meaning |
 |---|---|---|
 | Same allocation? | `same_instance` (`same_as` is an alias) | Both share the same underlying definitions, e.g. a clone. Fast pointer check; this is what `RollupEngine::apply` uses. |
-| Same definitions? | `is_compatible_with` | Dimensions, measures and aggregates match in count, order, names, types, aggregate `NAME`, `VERSION` and concrete type. Works for schemas built independently. |
+| Same definitions? | `is_compatible_with` | Dimensions, measures and aggregates match in count, order, names, types, aggregate `NAME`, `VERSION`, `canonical_config` and concrete type. Works for schemas built independently. |
+| Same definitions, in another process? | `Schema::id` / `Schema::descriptor` | A stable 256-bit `SchemaId` derived from a canonical encoding of the definition. Equal in every process that builds the same schema. |
 
 Dimension dictionary contents are deliberately not part of compatibility: dictionary ids are
 local to the state that accumulated them. Time-period semantics belong to the engine and
 retention configuration, not to `Schema`. A custom aggregate should bump `Aggregator::VERSION`
 whenever a change alters its results or makes its states unmergeable with the previous version.
+
+`SchemaId` is a SHA-256 over a documented, versioned byte layout (see the `schema_id` module); it
+does not depend on Rust's `Hash` or `TypeId`. A fingerprint is an identifier, not a proof, so
+where correctness depends on it, exchange `Schema::descriptor()` too and compare the bytes.
+`NAME` is what identifies an aggregate across processes, so give each distinct aggregate (each
+instantiation of a generic one included) its own `NAME`, and override
+`Aggregator::canonical_config` for any setting that changes its results.
 
 Dimension value ids are local to the `Engine` that issued them, so a `RollupEngine` folds
 batches from exactly one engine: it binds to the `SourceId` of the first batch it applies and
@@ -200,8 +209,8 @@ returns `ApplyError::SourceMismatch` for batches from any other engine, even one
 same schema. To use several cores, run one `Engine`/`RollupEngine` pair per shard and combine the
 results by value.
 
-The design background and the planned sharding work (worker-local dictionaries, dictionary
-remapping, a stable `SchemaId`) are described in
+The design background and the planned sharding work (worker-local dictionaries and dictionary
+remapping across workers) are described in
 [`docs/schema-identity-and-sharding.md`](https://github.com/StoyanTc/accreta/blob/main/docs/schema-identity-and-sharding.md).
 
 ## Approximate quantiles with TDigest

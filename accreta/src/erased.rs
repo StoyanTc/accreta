@@ -100,6 +100,7 @@ impl Clone for Box<dyn ErasedState> {
 pub struct AggregateFactory {
     name: &'static str,
     version: u32,
+    config: Vec<u8>,
     type_id: TypeId,
     make: fn() -> Box<dyn ErasedState>,
 }
@@ -117,6 +118,7 @@ impl AggregateFactory {
         Self {
             name: A::NAME,
             version: A::VERSION,
+            config: A::canonical_config(),
             type_id: TypeId::of::<A>(),
             make: || Box::new(A::identity()),
         }
@@ -132,14 +134,22 @@ impl AggregateFactory {
         self.version
     }
 
+    /// The registered [`Aggregator::canonical_config`] bytes of this aggregate.
+    pub fn config(&self) -> &[u8] {
+        &self.config
+    }
+
     /// `true` if states built by `self` and `other` produce interchangeable results and can be
-    /// merged: same name, same version and the same concrete Rust type.
+    /// merged: same name, version and configuration, and the same concrete Rust type.
     ///
     /// The `TypeId` comparison is a within-process safeguard: merging erased states of two
     /// different types that share a name would panic on the downcast. It is deliberately not
     /// part of any cross-process identity; that is what name and version are for.
     pub fn is_compatible_with(&self, other: &AggregateFactory) -> bool {
-        self.name == other.name && self.version == other.version && self.type_id == other.type_id
+        self.name == other.name
+            && self.version == other.version
+            && self.config == other.config
+            && self.type_id == other.type_id
     }
 
     /// Produce a fresh identity state.
@@ -153,6 +163,7 @@ impl Debug for AggregateFactory {
         f.debug_struct("AggregateFactory")
             .field("name", &self.name)
             .field("version", &self.version)
+            .field("config", &self.config)
             .finish()
     }
 }

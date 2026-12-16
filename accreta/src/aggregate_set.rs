@@ -8,6 +8,7 @@ use crate::erased::{AggregateFactory, ErasedState};
 use crate::errors::SchemaError;
 use crate::measures::{MeasureDefinition, MeasureId, MeasureNumber, MeasureValue};
 use crate::sample::Sample;
+use crate::schema_id::{self, SchemaId};
 
 /// Defines a named dimension in the schema.
 #[derive(Debug, Clone)]
@@ -28,6 +29,14 @@ pub struct DimensionDefinition {
 pub struct Schema {
     dimensions: Arc<Vec<DimensionDefinition>>,
     measures: Arc<Vec<MeasureDefinition>>,
+    /// Canonical descriptor and its fingerprint, computed once in [`SchemaBuilder::build`].
+    identity: Arc<SchemaIdentity>,
+}
+
+#[derive(Debug)]
+struct SchemaIdentity {
+    id: SchemaId,
+    descriptor: Vec<u8>,
 }
 
 impl Schema {
@@ -41,6 +50,22 @@ impl Schema {
     pub fn same_instance(&self, other: &Schema) -> bool {
         Arc::ptr_eq(&self.measures, &other.measures)
             && Arc::ptr_eq(&self.dimensions, &other.dimensions)
+    }
+
+    /// The stable fingerprint of this schema's definition.
+    ///
+    /// Equal for schemas with equal definitions, in any process: independently built
+    /// equivalent schemas share an id even though they are different instances. Computed once
+    /// when the schema is built. See [`SchemaId`] for what it covers and guarantees.
+    pub fn id(&self) -> SchemaId {
+        self.identity.id
+    }
+
+    /// The canonical byte encoding the [`id`](Self::id) is derived from (documented in
+    /// [`schema_id`]). Exchange it alongside the id where correctness depends on the
+    /// definitions really being equal, and compare it on receipt.
+    pub fn descriptor(&self) -> &[u8] {
+        &self.identity.descriptor
     }
 
     /// Alias of [`same_instance`](Self::same_instance), kept with its existing meaning.
@@ -64,6 +89,10 @@ impl Schema {
     pub fn is_compatible_with(&self, other: &Schema) -> bool {
         if self.same_instance(other) {
             return true;
+        }
+        // Different fingerprints mean different definitions: no need to walk them.
+        if self.identity.id != other.identity.id {
+            return false;
         }
 
         self.dimensions.len() == other.dimensions.len()
@@ -238,9 +267,16 @@ impl SchemaBuilder {
             return Err(SchemaError::NoMeasures);
         }
 
+        let descriptor = schema_id::encode_descriptor(&self.dimensions, &self.measures);
+        let identity = SchemaIdentity {
+            id: SchemaId::of_descriptor(&descriptor),
+            descriptor,
+        };
+
         Ok(Schema {
             measures: Arc::new(self.measures),
             dimensions: Arc::new(self.dimensions),
+            identity: Arc::new(identity),
         })
     }
 }

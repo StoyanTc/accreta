@@ -22,11 +22,22 @@ All notable changes to the Accreta project are documented here.
   accept it whenever the sequence and dictionary lengths happened to line up, and then resolved
   that engine's ids against the wrong dictionary. It is now rejected with
   `ApplyError::SourceMismatch`. A cloned `Engine` is a new source.
+- **Stable `SchemaId`** (phase 3 of the same document). `Schema::id()` returns a 256-bit
+  fingerprint (SHA-256) of a canonical, versioned encoding of the schema, and
+  `Schema::descriptor()` returns that encoding so it can be exchanged and compared where
+  correctness depends on it. Independently built equivalent schemas, in any process, get the same
+  id. The encoding is documented in the new `schema_id` module and pinned by a test. It does not
+  use `Hash`, `TypeId` or `type_name`. Computed once in `SchemaBuilder::build`.
+- `Aggregator::canonical_config()` (default: empty) for settings that change an aggregate's
+  results, such as precision. It is part of the descriptor and of `is_compatible_with`.
+  `TDigest` reports its compression factor.
 - `Aggregator::VERSION` (default `1`) and `AggregateFactory::version` /
   `AggregateFactory::is_compatible_with`. Bump `VERSION` when an aggregate's results change.
 
 #### Changed
 
+- `accreta` now depends on `sha2` (pure Rust) for the schema fingerprint.
+- `Schema` carries one more `Arc`, so cloning it costs one extra reference-count increment.
 - `ApplyError` has a new variant, `SourceMismatch`; exhaustive matches on it need an extra arm.
 - A `RollupEngine` fed by one engine no longer accepts batches from another. Use one
   `RollupEngine` per engine and combine results by value
