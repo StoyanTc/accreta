@@ -35,6 +35,12 @@ and version — see the table below for links and install instructions.
 | [`accreta-gui`] | (./accreta-gui) | Svelte 5 + D3 dashboard | npm |  [Getting started](./accreta-gui/README.md) |
 | `accreta-go` | Go | — | planned |
 
+## Design documents
+
+- [Schema identity and sharding](./docs/schema-identity-and-sharding.md): schema identity versus
+  compatibility, dimension dictionary ownership and the plan for parallel aggregation.
+- [Performance](./docs/performance.md): measurements for the core library.
+
 ## Development
 
 This is a Cargo workspace. Standard commands work from the repo root:

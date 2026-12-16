@@ -17,6 +17,26 @@ where
     /// The name this aggregate is registered and looked up under.
     const NAME: &'static str;
 
+    /// The version of this aggregate's semantics.
+    ///
+    /// Two schemas are only [compatible](crate::aggregate_set::Schema::is_compatible_with) if
+    /// every aggregate agrees on both [`NAME`](Self::NAME) and `VERSION`. Bump it whenever a
+    /// change to the aggregate alters the results it produces from the same input, or makes its
+    /// states unmergeable with states produced by the previous version. Defaults to `1`.
+    const VERSION: u32 = 1;
+
+    /// Canonical bytes for every setting that changes this aggregate's results or the
+    /// mergeability of its states, such as a precision or a compression factor.
+    ///
+    /// The bytes feed [`Schema::is_compatible_with`](crate::aggregate_set::Schema::is_compatible_with)
+    /// and the [`SchemaId`](crate::schema_id::SchemaId) fingerprint, so they must be
+    /// deterministic: encode integers with a fixed width and byte order, and never include
+    /// addresses, hash-map iteration order or anything else that varies between runs. Defaults
+    /// to no configuration.
+    fn canonical_config() -> Vec<u8> {
+        Vec::new()
+    }
+
     /// Fold one raw measure value into this state.
     fn update(&self, value: Self::Input) -> Self
     where

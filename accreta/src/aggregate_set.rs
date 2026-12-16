@@ -8,6 +8,7 @@ use crate::erased::{AggregateFactory, ErasedState};
 use crate::errors::SchemaError;
 use crate::measures::{MeasureDefinition, MeasureId, MeasureNumber, MeasureValue};
 use crate::sample::Sample;
+use crate::schema_id::{self, SchemaId};
 
 /// Defines a named dimension in the schema.
 #[derive(Debug, Clone)]
@@ -28,14 +29,93 @@ pub struct DimensionDefinition {
 pub struct Schema {
     dimensions: Arc<Vec<DimensionDefinition>>,
     measures: Arc<Vec<MeasureDefinition>>,
+    /// Canonical descriptor and its fingerprint, computed once in [`SchemaBuilder::build`].
+    identity: Arc<SchemaIdentity>,
+}
+
+#[derive(Debug)]
+struct SchemaIdentity {
+    id: SchemaId,
+    descriptor: Vec<u8>,
 }
 
 impl Schema {
-    /// `true` if `other` is this very schema (or a clone of it), as opposed to a schema that
-    /// merely looks the same. Buckets built from different schema instances cannot be merged.
-    pub fn same_as(&self, other: &Schema) -> bool {
+    /// `true` if `other` is this very schema (or a clone of it): both share the same underlying
+    /// allocations. This is a fast *instance identity* check, and it is the check the pipeline
+    /// uses today.
+    ///
+    /// Two schemas built independently from identical definitions are **not** the same
+    /// instance. Use [`is_compatible_with`](Self::is_compatible_with) to ask whether two
+    /// schemas are interchangeable by definition.
+    pub fn same_instance(&self, other: &Schema) -> bool {
         Arc::ptr_eq(&self.measures, &other.measures)
             && Arc::ptr_eq(&self.dimensions, &other.dimensions)
+    }
+
+    /// The stable fingerprint of this schema's definition.
+    ///
+    /// Equal for schemas with equal definitions, in any process: independently built
+    /// equivalent schemas share an id even though they are different instances. Computed once
+    /// when the schema is built. See [`SchemaId`] for what it covers and guarantees.
+    pub fn id(&self) -> SchemaId {
+        self.identity.id
+    }
+
+    /// The canonical byte encoding the [`id`](Self::id) is derived from (documented in
+    /// [`schema_id`]). Exchange it alongside the id where correctness depends on the
+    /// definitions really being equal, and compare it on receipt.
+    pub fn descriptor(&self) -> &[u8] {
+        &self.identity.descriptor
+    }
+
+    /// Alias of [`same_instance`](Self::same_instance), kept with its existing meaning.
+    pub fn same_as(&self, other: &Schema) -> bool {
+        self.same_instance(other)
+    }
+
+    /// `true` if `other` defines the same aggregation semantics as this schema, even when it was
+    /// constructed independently (*semantic compatibility*).
+    ///
+    /// Pointer identity is used as a fast path. Otherwise the definitions are compared:
+    ///
+    /// - dimensions: count, order and names (a dimension's id is its position);
+    /// - measures: count, order, names and numeric types;
+    /// - aggregates of each measure: count, order, name, [`Aggregator::VERSION`] and concrete
+    ///   type.
+    ///
+    /// Dictionary contents are *not* part of schema compatibility: dictionary ids are local to
+    /// the state that accumulated them. Time-period and calendar semantics live in the engine
+    /// and retention configuration, not in `Schema`, and are not covered here.
+    pub fn is_compatible_with(&self, other: &Schema) -> bool {
+        if self.same_instance(other) {
+            return true;
+        }
+        // Different fingerprints mean different definitions: no need to walk them.
+        if self.identity.id != other.identity.id {
+            return false;
+        }
+
+        self.dimensions.len() == other.dimensions.len()
+            && self.measures.len() == other.measures.len()
+            && self
+                .dimensions
+                .iter()
+                .zip(other.dimensions.iter())
+                .all(|(a, b)| a.id == b.id && a.name == b.name)
+            && self
+                .measures
+                .iter()
+                .zip(other.measures.iter())
+                .all(|(a, b)| {
+                    a.id == b.id
+                        && a.name == b.name
+                        && a.data_type == b.data_type
+                        && a.factories.len() == b.factories.len()
+                        && a.factories
+                            .iter()
+                            .zip(b.factories.iter())
+                            .all(|(x, y)| x.is_compatible_with(y))
+                })
     }
 
     /// A builder-style schema you can grow with [`SchemaBuilder::dimension`] and [`SchemaBuilder::measure`].
@@ -187,9 +267,16 @@ impl SchemaBuilder {
             return Err(SchemaError::NoMeasures);
         }
 
+        let descriptor = schema_id::encode_descriptor(&self.dimensions, &self.measures);
+        let identity = SchemaIdentity {
+            id: SchemaId::of_descriptor(&descriptor),
+            descriptor,
+        };
+
         Ok(Schema {
             measures: Arc::new(self.measures),
             dimensions: Arc::new(self.dimensions),
+            identity: Arc::new(identity),
         })
     }
 }

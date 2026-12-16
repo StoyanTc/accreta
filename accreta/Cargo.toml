@@ -1,6 +1,6 @@
 [package]
 name = "accreta"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.85"
 description = "A reusable mergeable-state aggregation framework for time-series rollups"
@@ -12,6 +12,7 @@ keywords = ["aggregation", "time-series", "rollup", "statistics", "metrics"]
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 foldhash = "0.2.0"
+sha2 = "0.10"
 thiserror = "2.0.20"
 
 [features]

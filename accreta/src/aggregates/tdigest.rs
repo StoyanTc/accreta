@@ -323,6 +323,10 @@ impl Aggregator for TDigest {
 
     const NAME: &'static str = "tdigest";
 
+    fn canonical_config() -> Vec<u8> {
+        (DEFAULT_TDIGEST_COMPRESSION as u64).to_le_bytes().to_vec()
+    }
+
     fn update(&self, value: f64) -> Self {
         let mut result = self.clone();
         result.update_in_place(value);

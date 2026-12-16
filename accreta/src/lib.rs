@@ -140,6 +140,7 @@ pub mod monoid;
 pub mod pipeline;
 pub mod retention;
 pub mod sample;
+pub mod schema_id;
 pub(crate) mod time_map;
 
 pub use aggregate_set::{AggregateSet, Schema, SchemaBuilder};
@@ -152,7 +153,8 @@ pub use dimensions::{
 pub use engine::{Engine, IngestOutcome, IngestStats};
 pub use monoid::Monoid;
 pub use pipeline::{
-    ApplyError, ApplyReport, RollupEngine, RollupSnapshot, RollupStats, SealedBatch,
+    ApplyError, ApplyReport, RollupEngine, RollupSnapshot, RollupStats, SealedBatch, SourceId,
 };
 pub use retention::Retention;
 pub use sample::Sample;
+pub use schema_id::SchemaId;

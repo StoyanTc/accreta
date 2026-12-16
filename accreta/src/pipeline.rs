@@ -41,6 +41,10 @@
 //! - this cost is inherent to isolating readers from aggregates that keep changing. It can
 //!   only be made proportional to the groups that *changed*, not removed.
 //!
+//! A `RollupEngine` is bound to the engine whose first batch it applied (see [`SourceId`]) and
+//! rejects batches from any other with [`ApplyError::SourceMismatch`]: dimension ids are local to
+//! one engine's dictionaries, and mixing them would silently attach values to the wrong ids.
+//!
 //! To use many cores, run one `Engine`/`RollupEngine` pair per shard, routing each sample to a
 //! shard by a stable hash of its series. Interned dimension ids are shard-local, so combine
 //! results across shards by *value* with [`RollupSnapshot::query_range_by_value`] and
@@ -49,6 +53,7 @@
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Utc};
 use thiserror::Error;
@@ -64,6 +69,53 @@ use crate::time_map::TimeMap;
 
 pub use crate::level_ops::merge_grouped_by_value;
 
+/// Identifies the [`Engine`](crate::engine::Engine) that sealed a batch, and therefore the
+/// dictionary its dimension ids belong to.
+///
+/// Dimension value ids are local to one engine's dictionaries: id `1` in one engine need not
+/// name the same value as id `1` in another, even when both use the same schema. A
+/// [`RollupEngine`] therefore folds batches from exactly one source. Source ids are unique
+/// within a process and carry no meaning across processes or restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SourceId(u64);
+
+impl SourceId {
+    /// Mint an id no other source in this process has.
+    pub(crate) fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        SourceId(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl std::fmt::Display for SourceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "source-{}", self.0)
+    }
+}
+
+/// The source an [`Engine`](crate::engine::Engine) stamps on its batches.
+///
+/// Cloning an engine forks its dictionaries and sequence from then on, so a clone is a new
+/// source: its `Clone` mints a fresh id instead of copying the original's.
+#[derive(Debug)]
+pub(crate) struct EngineSource(SourceId);
+
+impl EngineSource {
+    pub(crate) fn new() -> Self {
+        EngineSource(SourceId::next())
+    }
+
+    pub(crate) fn id(&self) -> SourceId {
+        self.0
+    }
+}
+
+impl Clone for EngineSource {
+    fn clone(&self) -> Self {
+        EngineSource::new()
+    }
+}
+
 /// New dictionary entries for one dimension, in id order.
 #[derive(Debug, Clone)]
 pub(crate) struct DictionaryUpdate {
@@ -77,6 +129,7 @@ pub(crate) struct DictionaryUpdate {
 /// Owned and `Send`: build it on the ingest thread, apply it anywhere.
 #[derive(Debug, Clone)]
 pub struct SealedBatch {
+    pub(crate) source: SourceId,
     pub(crate) seq: u64,
     pub(crate) schema: Schema,
     pub(crate) deltas: Vec<Bucket>,
@@ -84,6 +137,11 @@ pub struct SealedBatch {
 }
 
 impl SealedBatch {
+    /// The engine that sealed this batch; its dictionary defines the dimension ids in it.
+    pub fn source(&self) -> SourceId {
+        self.source
+    }
+
     /// Position of this batch in its engine's sequence; batches must be applied in order.
     pub fn seq(&self) -> u64 {
         self.seq
@@ -114,6 +172,18 @@ pub enum ApplyError {
     /// The batch was sealed by an engine built from a different [`Schema`] instance.
     #[error("batch was sealed by an engine with a different schema")]
     SchemaMismatch,
+    /// The batch was sealed by a different engine than the one this `RollupEngine` is folding.
+    ///
+    /// Dimension ids are local to the engine's dictionaries, so batches from different engines
+    /// cannot be folded into one `RollupEngine`, even if their schemas match. Use one
+    /// `RollupEngine` per engine and combine results by value.
+    #[error("batch was sealed by {got}, but this rollup folds batches from {expected}")]
+    SourceMismatch {
+        /// The source this `RollupEngine` is bound to.
+        expected: SourceId,
+        /// The source of the batch it was given.
+        got: SourceId,
+    },
     /// The batch's dictionary entries do not continue this engine's dictionary.
     #[error("dictionary update for dimension {dimension} does not continue the known entries")]
     DictionaryGap {
@@ -326,6 +396,8 @@ pub struct RollupEngine {
     view: RollupSnapshot,
     retention: Retention,
     floors: [Option<DateTime<Utc>>; BucketLevel::ALL.len()],
+    /// The engine whose dictionary the view replicates; set by the first applied batch.
+    source: Option<SourceId>,
     next_seq: u64,
     stats: RollupStats,
 }
@@ -356,9 +428,16 @@ impl RollupEngine {
             },
             retention,
             floors: [None; BucketLevel::ALL.len()],
+            source: None,
             next_seq: 0,
             stats: RollupStats::default(),
         }
+    }
+
+    /// The engine this `RollupEngine` is bound to: the source of the first batch applied, or
+    /// `None` before any batch has been applied. Later batches must come from the same source.
+    pub fn source(&self) -> Option<SourceId> {
+        self.source
     }
 
     /// This engine's current retention policy.
@@ -392,6 +471,14 @@ impl RollupEngine {
         if !batch.schema.same_as(&self.view.schema) {
             return Err(ApplyError::SchemaMismatch);
         }
+        if let Some(expected) = self.source
+            && expected != batch.source
+        {
+            return Err(ApplyError::SourceMismatch {
+                expected,
+                got: batch.source,
+            });
+        }
         if batch.seq != self.next_seq {
             return Err(ApplyError::OutOfOrder {
                 expected: self.next_seq,
@@ -407,6 +494,7 @@ impl RollupEngine {
         }
 
         let seq = batch.seq;
+        self.source = Some(batch.source);
         for update in batch.dictionary {
             self.view.dictionary.push(update);
         }

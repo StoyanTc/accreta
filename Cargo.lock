@@ -4,18 +4,19 @@ version = 4
 
 [[package]]
 name = "accreta"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "arc-swap",
  "chrono",
  "criterion",
  "foldhash",
+ "sha2 0.10.9",
  "thiserror 2.0.20",
 ]
 
 [[package]]
 name = "accreta-ffi"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "accreta",
  "cbindgen",
@@ -24,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "accreta-java"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "accreta",
  "chrono",
@@ -33,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "accreta-metrics"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "accreta",
  "argon2",
@@ -55,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "accreta-node"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "accreta",
  "chrono",
@@ -66,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "accreta-py"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "accreta",
  "chrono",
@@ -75,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "accreta-wasm"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "accreta",
  "chrono",
