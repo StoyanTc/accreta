@@ -29,6 +29,11 @@ All notable changes to the Accreta project are documented here.
     `resolve_dimension_value` or the `*_by_value` queries.
 - `tests/multi_source_merge.rs`: the correctness tests listed in the design document, including a
   randomized comparison of N workers against a brute-force oracle over several merge orders.
+- `SealedBatch::group_count`: the number of dimension groups a batch asks the rollup to fold, for
+  sizing the work of a batch next to `delta_count`.
+- Benchmarks (phase 6): `examples/merge_scaling.rs` (coordinator capacity per group and workers
+  served, plus a live producers-and-applier mode), and a `rollup_apply` group in
+  `benches/engine_bench.rs`. Results and caveats are in `docs/performance.md`.
 
 #### Unchanged
 

@@ -32,6 +32,7 @@ use accreta::bucket::{Bucket, BucketLevel};
 use accreta::dimensions::{DimensionDictionaries, DimensionDictionary, DimensionValues};
 use accreta::engine::Engine;
 use accreta::measures::{MeasureId, MeasureValue, MeasureValues};
+use accreta::pipeline::{RollupEngine, SealedBatch};
 use accreta::sample::Sample;
 
 fn basic_schema() -> Schema {
@@ -207,6 +208,111 @@ fn bench_dimension_dictionary_lookup(c: &mut Criterion) {
     });
 }
 
+// ---------------------------------------------------------------------
+// Applying sealed batches: one engine into RollupEngine::new, against the same batches (and
+// several engines' batches) into RollupEngine::merging. Inputs are built once; cloning them per
+// iteration is setup, not timed. Throughput is in groups folded. For the interleaved,
+// multi-worker view see `examples/merge_scaling.rs`.
+// ---------------------------------------------------------------------
+
+fn apply_schema() -> Schema {
+    let mut builder = Schema::builder();
+    builder.dimension("host").dimension("region");
+    builder
+        .measure::<f64>("value")
+        .with::<Sum<f64>>()
+        .with_any::<Count>();
+    builder.build().expect("schema should build")
+}
+
+fn worker_batches(schema: Schema, worker: usize) -> Vec<SealedBatch> {
+    let t0 = Utc.with_ymd_and_hms(2026, 3, 15, 0, 0, 0).unwrap();
+    let mut engine = Engine::new(schema);
+    let mut batches = Vec::new();
+    for i in 0..20_000usize {
+        // A different value order per worker, so each worker's dictionary numbers differently.
+        let host = format!("host{}", (i * (7 + 2 * worker) + worker) % 64);
+        let region = format!("region{}", i % 4);
+        engine
+            .ingest(
+                t0 + Duration::milliseconds(i as i64),
+                [(i % 64) as f64],
+                [host.as_str(), region.as_str()],
+            )
+            .unwrap();
+        if i % 5_000 == 4_999 {
+            batches.push(engine.seal());
+        }
+    }
+    batches.push(engine.seal());
+    batches
+}
+
+fn bench_apply(c: &mut Criterion) {
+    let mut group = c.benchmark_group("rollup_apply");
+
+    let shared = apply_schema();
+    let same_instance = worker_batches(shared.clone(), 0);
+    let groups: usize = same_instance.iter().map(SealedBatch::group_count).sum();
+    group.throughput(Throughput::Elements(groups as u64));
+
+    group.bench_function("single_engine", |b| {
+        b.iter_batched(
+            || (RollupEngine::new(shared.clone()), same_instance.clone()),
+            |(mut rollup, batches)| {
+                for batch in batches {
+                    rollup.apply(batch).unwrap();
+                }
+                rollup
+            },
+            BatchSize::LargeInput,
+        );
+    });
+    group.bench_function("merging_same_schema_instance", |b| {
+        b.iter_batched(
+            || (RollupEngine::merging(shared.clone()), same_instance.clone()),
+            |(mut rollup, batches)| {
+                for batch in batches {
+                    rollup.apply(batch).unwrap();
+                }
+                rollup
+            },
+            BatchSize::LargeInput,
+        );
+    });
+
+    for workers in [1usize, 4] {
+        let per_worker: Vec<Vec<SealedBatch>> = (0..workers)
+            .map(|w| worker_batches(apply_schema(), w))
+            .collect();
+        let mut interleaved = Vec::new();
+        for round in 0..per_worker[0].len() {
+            for batches in &per_worker {
+                interleaved.push(batches[round].clone());
+            }
+        }
+        let groups: usize = interleaved.iter().map(SealedBatch::group_count).sum();
+        group.throughput(Throughput::Elements(groups as u64));
+        group.bench_with_input(
+            BenchmarkId::new("merging_foreign_schemas", workers),
+            &interleaved,
+            |b, interleaved| {
+                b.iter_batched(
+                    || (RollupEngine::merging(shared.clone()), interleaved.clone()),
+                    |(mut rollup, batches)| {
+                        for batch in batches {
+                            rollup.apply(batch).unwrap();
+                        }
+                        rollup
+                    },
+                    BatchSize::LargeInput,
+                );
+            },
+        );
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_ingest,
@@ -214,5 +320,6 @@ criterion_group!(
     bench_aggregate_set_merge,
     bench_bucket_merge,
     bench_dimension_dictionary_lookup,
+    bench_apply,
 );
 criterion_main!(benches);

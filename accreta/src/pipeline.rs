@@ -156,6 +156,13 @@ impl SealedBatch {
         self.deltas.len()
     }
 
+    /// Total number of dimension groups across all contributions: the number of group states
+    /// applying the batch has to fold into each level. Together with
+    /// [`delta_count`](Self::delta_count) it sizes the work a batch represents.
+    pub fn group_count(&self) -> usize {
+        self.deltas.iter().map(Bucket::group_count).sum()
+    }
+
     /// `true` if the batch carries neither contributions nor new dictionary entries.
     pub fn is_empty(&self) -> bool {
         self.deltas.is_empty() && self.dictionary.is_empty()

@@ -1,6 +1,6 @@
 # Performance and memory
 
-Measured in December 2026 on accreta 0.5.1 (see the [CHANGELOG](../CHANGELOG.md)). The numbers are indicative, not guarantees: they come from two
+Measured in December 2026 on accreta 0.5.1; the section on [merging several engines](#merging-several-engines) on accreta 0.7.0 (see the [CHANGELOG](../CHANGELOG.md)). The numbers are indicative, not guarantees: they come from two
 specific machines and a synthetic workload (see [Limits of this data](#limits-of-this-data)).
 
 ## Summary
@@ -13,6 +13,10 @@ specific machines and a synthetic workload (see [Limits of this data](#limits-of
   shared-state bottleneck in the engine or in the seal/apply pipeline.
 - **The fold side is free** at the tested sizes: producers plus appliers ran as fast as producers
   alone (within noise).
+- **Merging several engines** into one rollup costs up to 22% more per group folded than folding one
+  engine (up to 48% with 8 workers whose hosts do not overlap). One merging coordinator folds
+  roughly 1-3 million group states per second on one CPU; how many workers that serves depends on
+  how many groups each worker produces per second of event time.
 - **Measure carefully.** On a laptop, two runs of the same binary differed by 15-40%. Compare
   variants only when they are interleaved in the same process (see [Method](#method)).
 
@@ -125,6 +129,72 @@ affect the comparisons above, because all variants in an `--ab` run share one bi
 Explanations we believe but did not test: the efficiency gap to ideal at 4 threads is mostly the
 CPU lowering its clock when all cores are busy (a laptop part), plus shared cache.
 
+## Merging several engines
+
+Measured on accreta 0.7.0, Linux, 1 CPU (the machine used for the single-thread numbers), with
+`merge_scaling` in its default `capacity` mode: batches are produced first, then one thread folds
+them into a `RollupEngine::merging` rollup. Variants are interleaved in one process (7
+repetitions, medians). Every worker has its own `Schema` instance and meets the hosts in a
+different order, so every batch is translated. One measure, four aggregates, 300,000 samples per
+worker, a batch every 20,000 samples. `S` is the baseline: one engine into `RollupEngine::new`.
+
+**Cost per group state folded** (each fold touches all seven levels), nanoseconds:
+
+| Groups per second of event time | S (one engine) | 1 worker | 4 workers | 8 workers |
+|---|---|---|---|---|
+| 8 (4 hosts x 2 regions) | 315 | 361 (1.14x) | 307 (0.97x) | 295 (0.94x) |
+| 256 (64 x 4), shared hosts | 422 | 514 (1.22x) | 510 (1.21x) | 505 (1.20x) |
+| 256 (64 x 4), disjoint hosts | 402 | 463 (1.15x) | 538 (1.34x) | 595 (1.48x) |
+| 4,096 (1,024 x 4), shared hosts | 974 | 1,169 (1.20x) | 1,032 (1.06x) | 1,173 (1.20x) |
+
+What the data supports:
+
+- **Merging costs between 6% less and 22% more than a single engine** when workers share their
+  hosts. The price is
+  re-pointing each aggregate set at the rollup's schema and translating its keys; with the same
+  `Schema` instance and no translation needed, the difference was 7-10 microseconds per rollup
+  (interleaved, 200 repetitions), which is the cost of interning the first dictionary.
+- **The cost per group does not grow with the number of workers** when hosts are shared, so the
+  merge work is linear in the groups folded. Nothing superlinear showed up in the dictionary or
+  the remap tables.
+- **Disjoint hosts cost more** (1.48x at 8 workers): the rollup holds 8 times as many groups per
+  bucket, so its buckets are larger and cache behaviour worsens.
+- **Cost per group depends on the cardinality of the buckets it lands in** (295 ns at 8 groups,
+  about 1,170 ns at 4,096), not on the number of workers.
+
+**What one coordinator can serve.** A coordinator folds about 1 / (ns per group) group states per
+second: roughly 3 million at 8 groups, 2.0 million at 256 and 0.9 million at 4,096 on this CPU.
+A worker contributes one group state per active group per second of *event time*. So in real time
+one coordinator serves about (capacity / groups per worker per second) workers: with 256 active
+groups per worker, 2.0 M / 256, roughly 7,700 workers on one core.
+
+The benchmark does not run in real time: it advances event time by 1 ms per sample while ingesting
+at 5 million samples per second, which is about 5,000 times faster than real time. Measured at
+that speed, the ratio of coordinator rate to producer rate (`producers` in the output) was 28 to
+35 workers at 8 groups, 1.2 to 1.5 at 256 groups and 0.4 to 0.5 at 4,096. This is the case of
+replaying or back-filling history. It says that **with sparse groups, one coordinator cannot keep
+up with even one producer running at full speed**, because an engine pre-aggregates only what
+falls into the same group and second.
+
+Consequences:
+
+- Seal size does not change the coordinator's work: contributions are per `Second` bucket and
+  group, so larger batches only save per-batch overhead. (By construction; not measured with
+  different seal sizes.)
+- If one coordinator is not enough, partition by key so that each coordinator owns a disjoint set
+  of groups (strategy A in the [design document](./schema-identity-and-sharding.md)) and run
+  several merging rollups in parallel. Merging rollups need no coordination with each other.
+
+**A caveat about Criterion.** `cargo bench -- rollup_apply` tracks each variant over time, but it
+runs the variants one after another. In one run `merging_same_schema_instance` looked 31% slower
+than `single_engine`; interleaved in one process, the gap was 7-10 microseconds (2-3%). Do not
+compare variants across a Criterion run; use `merge_scaling` for that.
+
+Not measured: the live pipeline (W producer threads + one merging applier thread) on more than
+one core. `merge_scaling --mode live` runs it, but this machine had a single CPU, so the result
+would only measure thread contention. Run it on the multi-core machine:
+`cargo run --release --example merge_scaling -- --mode live --workers 1,2,3 --reps 9`.
+
 ## Snapshots
 
 `RollupEngine::snapshot()` returns an immutable view that readers can hold without blocking the
@@ -205,6 +275,9 @@ Observations:
 - Take `RollupEngine` snapshots at a modest rate (every few applies or less) and drop them when
   readers are done. Taking one is O(1); keeping one alive makes the next apply copy the open
   buckets (about 1.5x the cost of an apply).
+- Size a merging coordinator with `merge_scaling` on your own group counts: it folds roughly one
+  group state per 300-1,200 ns per core, and the groups per second of event time decide how many
+  workers one core serves. Past that, partition by key and run several merging rollups.
 - Keep `TDigest` on coarser periods or on measures with few groups.
 - Enable `fast-dictionary-hash` only for trusted dimension values.
 
@@ -218,6 +291,8 @@ Observations:
   eight-thread numbers across runs are not comparable. The comparisons inside one `--ab` run are.
 - **Memory** was measured as live requested bytes on Linux; peak memory, fragmentation under churn
   and Windows behaviour were not measured.
+- **Merging** was measured on one CPU, single-threaded, with one measure and four aggregates; the
+  live multi-threaded pipeline was not measured.
 - **Not measured:** latency distributions, cardinalities above 8,192 groups for time (only memory),
   `TDigest` throughput scaling, network ingestion, and behaviour beyond 8 threads.
 
@@ -228,6 +303,12 @@ Observations:
 cargo run --release --example shard_scaling -- --ab --prune --shards 1,2,4 --reps 9
 cargo run --release --example shard_scaling -- --mode ingest --prune --shards 1,2,4,8 --reps 5
 cargo run --release --example shard_scaling -- --mode pipeline --prune --shards 1,2,3,4 --reps 5
+
+# Merging several engines: coordinator capacity (single thread), then the live pipeline
+cargo run --release --example merge_scaling -- --workers 1,2,4,8 --reps 7
+cargo run --release --example merge_scaling -- --workers 1,4,8 --hosts 1024 --reps 5
+cargo run --release --example merge_scaling -- --mode live --workers 1,2,3 --reps 9
+cargo bench -p accreta --bench engine_bench -- rollup_apply
 
 # Single-thread cost split and allocations per phase
 cargo run --release --example phase_cost
