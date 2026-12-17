@@ -486,6 +486,51 @@ impl RollupEngine {
     ///
     /// A single-engine rollup ([`RollupEngine::new`]) does no translation and is cheaper; use
     /// this one only when several engines feed it.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use accreta::aggregate_set::Schema;
+    /// use accreta::aggregates::Sum;
+    /// use accreta::bucket::BucketLevel;
+    /// use accreta::dimensions::{DimensionId, DimensionMask};
+    /// use accreta::engine::Engine;
+    /// use accreta::measures::MeasureId;
+    /// use accreta::pipeline::RollupEngine;
+    /// use chrono::{Duration, TimeZone, Utc};
+    ///
+    /// let schema = || {
+    ///     let mut b = Schema::builder();
+    ///     b.dimension("host").measure::<f64>("requests").with::<Sum<f64>>();
+    ///     b.build().unwrap()
+    /// };
+    /// let t = Utc.with_ymd_and_hms(2026, 6, 1, 9, 0, 0).unwrap();
+    ///
+    /// // Two engines with independently built schemas meet the hosts in different orders.
+    /// let (mut a, mut b) = (Engine::new(schema()), Engine::new(schema()));
+    /// a.ingest(t, [1.0], ["alpha"])?;
+    /// a.ingest(t, [2.0], ["beta"])?;
+    /// b.ingest(t, [10.0], ["beta"])?;
+    /// b.ingest(t, [20.0], ["alpha"])?;
+    ///
+    /// let mut rollup = RollupEngine::merging(schema());
+    /// rollup.apply(a.seal())?;
+    /// rollup.apply(b.seal())?;
+    ///
+    /// let totals = rollup.snapshot().query_range_by_value(
+    ///     BucketLevel::Year,
+    ///     t,
+    ///     t + Duration::days(1),
+    ///     MeasureId(0),
+    ///     DimensionMask::new().with(DimensionId(0)),
+    /// )?;
+    /// let sum = |host: &str| {
+    ///     totals[&vec![host.to_string()]].get::<Sum<f64>>().unwrap().value()
+    /// };
+    /// assert_eq!(sum("alpha"), 21.0);
+    /// assert_eq!(sum("beta"), 12.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn merging(schema: Schema) -> Self {
         Self::merging_with_retention(schema, Retention::new())
     }

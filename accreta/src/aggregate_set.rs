@@ -57,6 +57,22 @@ impl Schema {
     /// Equal for schemas with equal definitions, in any process: independently built
     /// equivalent schemas share an id even though they are different instances. Computed once
     /// when the schema is built. See [`SchemaId`] for what it covers and guarantees.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use accreta::aggregate_set::Schema;
+    /// use accreta::aggregates::Sum;
+    ///
+    /// let build = || {
+    ///     let mut b = Schema::builder();
+    ///     b.dimension("host").measure::<f64>("latency").with::<Sum<f64>>();
+    ///     b.build().unwrap()
+    /// };
+    /// let (a, b) = (build(), build());
+    /// assert_eq!(a.id(), b.id());
+    /// assert_eq!(a.id().to_string().len(), 64); // lower-case hex of 32 bytes
+    /// ```
     pub fn id(&self) -> SchemaId {
         self.identity.id
     }
@@ -86,6 +102,25 @@ impl Schema {
     /// Dictionary contents are *not* part of schema compatibility: dictionary ids are local to
     /// the state that accumulated them. Time-period and calendar semantics live in the engine
     /// and retention configuration, not in `Schema`, and are not covered here.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use accreta::aggregate_set::Schema;
+    /// use accreta::aggregates::{Count, Sum};
+    ///
+    /// let build = |measure: &str| {
+    ///     let mut b = Schema::builder();
+    ///     b.dimension("host");
+    ///     b.measure::<f64>(measure).with::<Sum<f64>>().with_any::<Count>();
+    ///     b.build().unwrap()
+    /// };
+    /// let (a, twin, other) = (build("latency"), build("latency"), build("bytes"));
+    ///
+    /// assert!(!a.same_instance(&twin)); // two allocations ...
+    /// assert!(a.is_compatible_with(&twin)); // ... with the same definition
+    /// assert!(!a.is_compatible_with(&other)); // a different measure name is a different schema
+    /// ```
     pub fn is_compatible_with(&self, other: &Schema) -> bool {
         if self.same_instance(other) {
             return true;

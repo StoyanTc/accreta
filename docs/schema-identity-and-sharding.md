@@ -223,5 +223,25 @@ This is an architectural proposal, not yet a mandate to refactor. Before impleme
 | **3** Stable `SchemaId` | Done in 0.6.0: `Schema::id`, `Schema::descriptor`, `Aggregator::canonical_config`. |
 | **4** Dictionary remapping | Done in 0.7.0: `RollupEngine::merging` translates each engine's dictionary ids into the rollup's own dictionary. The mechanism lives in core; scheduling, queues and backpressure do not. |
 | **5** Tests of independently aggregated states | Done in 0.7.0: `tests/multi_source_merge.rs` covers every test in section 11. |
-| **6** Benchmarks of workers and merge cost | Done in 0.7.0 for merge cost and coordinator capacity (`merge_scaling`, `rollup_apply`; results in `docs/performance.md`). The live pipeline was measured on the 4-core laptop: one merging applier saturates at about 5 M samples/s, which bounds the pipeline from about 2 producers up. |
+| **6** Benchmarks of workers and merge cost | Done in 0.7.0 for merge cost and coordinator capacity (`merge_scaling`, `rollup_apply`; results in `docs/performance.md`). The live pipeline was measured on the 4-core laptop: one merging applier saturates at about 5 M samples/s, which bounds the pipeline from about 2 producers up; a second applier with groups split by key restored it to 0.93x of the producers' rate at 3 producers. |
 | **7** Scheduling, bounded queues, backpressure | Not in core; belongs to the runtime. |
+
+# **Using it**
+
+The phases above are usable from `accreta` 0.7.0. The short version, with runnable programs in
+`accreta/examples/`:
+
+```rust
+// Phase 1 and 3: is it the same instance, is it equivalent, what is its stable id?
+assert!(a.is_compatible_with(&twin));      // independently built, same definition
+assert_eq!(a.id(), twin.id());             // examples/schema_identity.rs
+
+// Phase 2 and 4: one engine per worker, each with its own dictionary; one rollup to merge them.
+let mut rollup = RollupEngine::merging(schema());
+rollup.apply(worker_a.seal())?;            // examples/merging_engines.rs
+rollup.apply(worker_b.seal())?;
+```
+
+`RollupEngine::new` stays the cheaper choice when one engine feeds the rollup, and it rejects
+batches from any other engine. How many appliers a deployment needs, and how to split the groups
+between them, is measured in `docs/performance.md` (`examples/merge_scaling.rs`).

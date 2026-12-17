@@ -35,6 +35,18 @@ All notable changes to the Accreta project are documented here.
   served, plus a live producers-and-appliers mode with `--appliers` and `--route worker|key`), and a `rollup_apply` group in
   `benches/engine_bench.rs`. Results and caveats are in `docs/performance.md`.
 
+- Examples `schema_identity` and `merging_engines`, and rustdoc examples on `Schema::id`,
+  `Schema::is_compatible_with` and `RollupEngine::merging` (compiled by `cargo test`).
+- A CI workflow (`.github/workflows/ci.yml`): tests on Linux and Windows, a build on the minimum
+  supported Rust version, clippy and rustfmt, and rustdoc with warnings denied.
+
+#### Changed
+
+- **Minimum supported Rust version is now 1.89** on every crate (the core declared 1.85, which it
+  has not built with since it started using `if let` chains; the bindings declared none). 1.89 is
+  the oldest toolchain the whole workspace was built and checked with. The workspace resolver is
+  now `3`, so dependency updates respect it.
+
 #### Unchanged
 
 - `RollupEngine::new` still folds exactly one engine, does no translation, and still requires the
@@ -43,7 +55,9 @@ All notable changes to the Accreta project are documented here.
 ### Bindings
 
 Updated to `0.3.5`. Bump the pinned `accreta` version to `0.7.0`. No binding source changes; the
-merging rollup is not exposed through the bindings.
+merging rollup is not exposed through the bindings. `accreta-py` now requires PyO3 `0.29.3`, which
+fixes `clippy::clone_on_copy` warnings that `#[pyclass(from_py_object)]` on `Copy` classes
+triggered under `-D warnings`.
 
 ### Metrics (`accreta-metrics`)
 
