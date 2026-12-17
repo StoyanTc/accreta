@@ -24,7 +24,8 @@
 //! **`--mode live`**: W producer threads (own `Engine`, own `Schema`) feed one applier thread
 //! that owns a merging rollup, through a bounded channel. Reports the producers' total rate with
 //! the applier attached (P) and with batches discarded (I), and how long the applier needs after
-//! the producers have finished (lag). Needs W + 1 free cores to say anything about scaling.
+//! the last producer has finished (lag: the time to drain the batches still queued; producer and
+//! engine teardown are not counted). Needs W + 1 free cores to say anything about scaling.
 //!
 //! Options (all optional):
 //!   --workers 1,2,4     number of source engines to sweep
@@ -365,11 +366,11 @@ fn live(cfg: &Config) {
             // Alternate which one goes first.
             for turn in 0..2 {
                 let with_applier = (turn + rep) % 2 == 1;
-                let (producers_secs, applier_secs) = run_live(cfg, w, with_applier);
+                let (producers_secs, lag_secs) = run_live(cfg, w, with_applier);
                 let rate = (w * cfg.samples) as f64 / producers_secs / 1e6;
                 if with_applier {
                     p_rates.push(rate);
-                    lags.push((applier_secs - producers_secs).max(0.0) * 1e3);
+                    lags.push(lag_secs * 1e3);
                 } else {
                     i_rates.push(rate);
                 }
@@ -387,7 +388,8 @@ fn live(cfg: &Config) {
     );
 }
 
-/// Returns (seconds until every producer finished, seconds until the applier finished).
+/// Returns (seconds until the slowest producer finished, seconds from the last producer
+/// finishing to the applier having applied the last batch).
 fn run_live(cfg: &Config, workers: usize, with_applier: bool) -> (f64, f64) {
     let barrier = Arc::new(Barrier::new(workers + 2));
     let (tx, rx) = mpsc::sync_channel::<SealedBatch>(workers * 4);
@@ -398,15 +400,15 @@ fn run_live(cfg: &Config, workers: usize, with_applier: bool) -> (f64, f64) {
         thread::spawn(move || {
             let mut rollup = RollupEngine::merging(schema);
             barrier.wait();
-            let start = Instant::now();
+            let mut last_applied = Instant::now();
             while let Ok(batch) = rx.recv() {
                 if with_applier {
                     rollup.apply(batch).expect("apply");
                 }
+                last_applied = Instant::now();
             }
-            let done = start.elapsed().as_secs_f64();
             black_box(&rollup);
-            done
+            last_applied
         })
     };
 
@@ -422,21 +424,32 @@ fn run_live(cfg: &Config, workers: usize, with_applier: bool) -> (f64, f64) {
                 let engine = run_worker(schema(), &names, worker, &cfg, |batch| {
                     tx.send(batch).expect("applier is running");
                 });
-                let secs = start.elapsed().as_secs_f64();
+                let finished = Instant::now();
+                // Close this producer's end of the channel NOW. If it were dropped when the
+                // thread ends, the applier could not see the channel close until after the
+                // engine below (about a million small allocations) had been freed, and that
+                // teardown would be counted as applier lag.
+                drop(tx);
                 black_box(&engine);
-                secs
+                (finished.duration_since(start).as_secs_f64(), finished)
             })
         })
         .collect();
     drop(tx);
 
     barrier.wait();
-    let producers_secs = producers
-        .into_iter()
-        .map(|p| p.join().expect("producer"))
-        .fold(0.0, f64::max);
-    let applier_secs = applier.join().expect("applier");
-    (producers_secs, applier_secs)
+    let mut producers_secs = 0.0f64;
+    let mut last_finished: Option<Instant> = None;
+    for producer in producers {
+        let (secs, finished) = producer.join().expect("producer");
+        producers_secs = producers_secs.max(secs);
+        last_finished = Some(last_finished.map_or(finished, |t| t.max(finished)));
+    }
+    let last_applied = applier.join().expect("applier");
+    let lag = last_finished.map_or(0.0, |t| {
+        last_applied.saturating_duration_since(t).as_secs_f64()
+    });
+    (producers_secs, lag)
 }
 
 fn main() {
