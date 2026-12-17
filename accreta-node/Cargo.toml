@@ -1,6 +1,6 @@
 [package]
 name = "accreta-node"
-version = "0.3.4"
+version = "0.3.5"
 edition = "2024"
 description = "Node.js bindings for accreta, a mergeable-state aggregation engine with hierarchical time-series rollups"
 license = "MIT OR Apache-2.0"

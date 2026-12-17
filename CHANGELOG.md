@@ -4,6 +4,48 @@ All notable changes to the Accreta project are documented here.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-17
+
+### Core (`accreta`)
+
+#### Added
+
+- **Merging rollups with dictionary remapping** (phase 4 of `docs/schema-identity-and-sharding.md`).
+  `RollupEngine::merging` (and `merging_with_retention`) builds a rollup that folds batches from
+  any number of engines. Every engine numbers its dimension values independently, so the rollup
+  keeps a dictionary of its own and translates each batch's ids into it as the batch is applied;
+  contributions for the same logical value from different engines land in the same group.
+  `RollupEngine::is_merging` and `RollupEngine::source_count` report its state.
+  - Engines may be built from independently constructed schemas, provided they are
+    `is_compatible_with` the rollup's. Incompatible batches fail with `ApplyError::SchemaMismatch`
+    before anything is changed.
+  - Each engine's batches must still be applied in the order it sealed them
+    (`ApplyError::OutOfOrder` is reported per engine); batches of different engines may be
+    interleaved in any order, with the same result.
+  - A batch is applied as a whole or not at all.
+  - A source whose ids already match the rollup's (typically the first one) is folded without
+    translation.
+  - The ids in a merging rollup's snapshots belong to the rollup's dictionary. Read them with
+    `resolve_dimension_value` or the `*_by_value` queries.
+- `tests/multi_source_merge.rs`: the correctness tests listed in the design document, including a
+  randomized comparison of N workers against a brute-force oracle over several merge orders.
+
+#### Unchanged
+
+- `RollupEngine::new` still folds exactly one engine, does no translation, and still requires the
+  same `Schema` instance. `AggregateSet::merge` is unchanged.
+
+### Bindings
+
+Updated to `0.3.5`. Bump the pinned `accreta` version to `0.7.0`. No binding source changes; the
+merging rollup is not exposed through the bindings.
+
+### Metrics (`accreta-metrics`)
+
+Released as `0.3.5`. Updated the `accreta` dependency to `0.7.0`; no changes to the HTTP API.
+
+---
+
 ## [0.6.0] - 2026-12-15
 
 ### Core (`accreta`)

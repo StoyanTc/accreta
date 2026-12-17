@@ -44,6 +44,8 @@
 //! A `RollupEngine` is bound to the engine whose first batch it applied (see [`SourceId`]) and
 //! rejects batches from any other with [`ApplyError::SourceMismatch`]: dimension ids are local to
 //! one engine's dictionaries, and mixing them would silently attach values to the wrong ids.
+//! [`RollupEngine::merging`] is the rollup for several engines: it translates every batch's ids
+//! into a dictionary of its own.
 //!
 //! To use many cores, run one `Engine`/`RollupEngine` pair per shard, routing each sample to a
 //! shard by a stable hash of its series. Interned dimension ids are shard-local, so combine
@@ -178,7 +180,8 @@ pub enum ApplyError {
     ///
     /// Dimension ids are local to the engine's dictionaries, so batches from different engines
     /// cannot be folded into one `RollupEngine`, even if their schemas match. Use one
-    /// `RollupEngine` per engine and combine results by value.
+    /// `RollupEngine` per engine and combine results by value, or fold all the engines into a
+    /// [merging](RollupEngine::merging) rollup, which translates the ids.
     #[error("batch was sealed by {got}, but this rollup folds batches from {expected}")]
     SourceMismatch {
         /// The source this `RollupEngine` is bound to.

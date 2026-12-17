@@ -45,7 +45,7 @@ no-op.
 
 ```toml
 [dependencies]
-accreta = "0.6"
+accreta = "0.7"
 ```
 
 ### Cargo features
@@ -207,7 +207,30 @@ Dimension value ids are local to the `Engine` that issued them, so a `RollupEngi
 batches from exactly one engine: it binds to the `SourceId` of the first batch it applies and
 returns `ApplyError::SourceMismatch` for batches from any other engine, even one built from the
 same schema. To use several cores, run one `Engine`/`RollupEngine` pair per shard and combine the
-results by value.
+results by value, or merge the shards into one rollup as described next.
+
+### Merging several engines into one rollup
+
+`RollupEngine::merging(schema)` folds batches from any number of engines. It keeps a dictionary of
+its own and translates every batch's dimension ids into it as the batch is applied, so the same
+logical value from different engines ends up in the same group:
+
+```rust
+let mut rollup = RollupEngine::merging(schema);
+for batch in batches_from_workers {   // any interleaving between engines
+    rollup.apply(batch)?;
+}
+let snapshot = rollup.snapshot();     // ids are the rollup's own: read by value
+```
+
+- Engines may be built from independently constructed schemas as long as they are
+  `is_compatible_with` the rollup's; anything else is rejected with `ApplyError::SchemaMismatch`
+  and changes nothing.
+- Each engine's batches must be applied in the order it sealed them; different engines can be
+  interleaved freely and the result is the same.
+- Use `RollupEngine::new` when one engine feeds the rollup: it does no translation.
+- `Engine`, sealing and merging own no threads, queues or backpressure; scheduling is left to the
+  caller (or a runtime built on top).
 
 The design background and the planned sharding work (worker-local dictionaries and dictionary
 remapping across workers) are described in

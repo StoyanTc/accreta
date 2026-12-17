@@ -221,5 +221,7 @@ This is an architectural proposal, not yet a mandate to refactor. Before impleme
 | **1** Schema identity and compatibility | Done in 0.6.0: `Schema::same_instance`, `Schema::is_compatible_with`, `Aggregator::VERSION`. |
 | **2** Ownership of definitions and dictionaries | Done in 0.6.0: schema definitions are shared and immutable; dictionaries belong to the `Engine` that issued the ids, and a `RollupEngine` is bound to one source (`SourceId`, `ApplyError::SourceMismatch`). |
 | **3** Stable `SchemaId` | Done in 0.6.0: `Schema::id`, `Schema::descriptor`, `Aggregator::canonical_config`. |
-| **4** Dictionary remapping | Planned for 0.7.0, together with phase 5 tests. |
-| **5 to 7** | Not started. Phase 7 belongs to the runtime. |
+| **4** Dictionary remapping | Done in 0.7.0: `RollupEngine::merging` translates each engine's dictionary ids into the rollup's own dictionary. The mechanism lives in core; scheduling, queues and backpressure do not. |
+| **5** Tests of independently aggregated states | Done in 0.7.0: `tests/multi_source_merge.rs` covers every test in section 11. |
+| **6** Benchmarks of workers and merge cost | Not started as Criterion benchmarks. |
+| **7** Scheduling, bounded queues, backpressure | Not in core; belongs to the runtime. |
