@@ -2,6 +2,7 @@
 name = "accreta-java"
 version = "0.3.5"
 edition = "2024"
+rust-version = "1.89"
 
 # Builds a cdylib so the JVM can `System.loadLibrary("accreta_java")`.
 # Adjust the path below to wherever `accreta` actually lives in your workspace

@@ -2,6 +2,7 @@
 name = "accreta-ffi"
 version = "0.3.5"
 edition = "2024"
+rust-version = "1.89"
 
 [lib]
 # cdylib for the shared object (.so), staticlib in case you ever want to
