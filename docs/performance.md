@@ -19,7 +19,8 @@ specific machines and a synthetic workload (see [Limits of this data](#limits-of
   roughly 1-3 million group states per second on one CPU; how many workers that serves depends on
   how many groups each worker produces per second of event time. In the live pipeline on the
   4-core laptop, one applier saturated at about 5 million samples per second (about 1.2 million
-  group states per second): with 3 producers the pipeline ran at 0.78x of producers alone.
+  group states per second): with 3 producers the pipeline ran at 0.78x of producers alone. A
+  second applier, with groups split by key, brought that to 0.93x.
 - **Measure carefully.** On a laptop, two runs of the same binary differed by 15-40%. Compare
   variants only when they are interleaved in the same process (see [Method](#method)).
 
@@ -243,10 +244,44 @@ What the data supports:
   read a trend into it.
 
 **Several appliers.** `merge_scaling` can also run K appliers (`--appliers`), either giving each
-producer one fixed applier (`--route worker`, hosts may repeat across rollups and are combined by
-value when read) or splitting the groups by key (`--route key`, every producer keeps one engine per
-applier; the rollups own disjoint groups). No results yet: they need W + K free physical cores,
-which the laptop has only up to 4 threads.
+producer one fixed applier (`--route worker`; hosts may repeat across rollups and are combined by
+value when read) or splitting the groups by key (`--route key`; every producer keeps one engine
+per applier and the rollups own disjoint groups). On the laptop, with 2 and 3 producers and 1 and
+2 appliers (4 and 5 threads, 9 repetitions, `--verify` on the key-routed run), rates in millions
+of samples per second summed over all producers:
+
+| Route | Workers | Appliers | I | P | P / I | lag |
+|---|---|---|---|---|---|---|
+| key | 2 | 1 | 6.68 | 5.49 | 0.82x | 28.2 ms |
+| key | 2 | 2 | 7.07 | 6.55 | 0.93x | 1.6 ms |
+| key | 3 | 1 | 8.85 | 6.43 | 0.73x | 34.0 ms |
+| key | 3 | 2 | 7.82 | 7.30 | 0.93x | 2.5 ms |
+| worker | 2 | 1 | 7.22 | 5.38 | 0.75x | 26.8 ms |
+| worker | 2 | 2 | 7.35 | 5.98 | 0.81x | 4.9 ms |
+| worker | 3 | 1 | 8.86 | 6.55 | 0.74x | 34.4 ms |
+| worker | 3 | 2 | 8.08 | 6.97 | 0.86x | 31.6 ms |
+
+What the data supports:
+
+- **One applier was the limit in every row with K = 1** (P / I 0.73-0.82, lag 27-34 ms: the
+  queue was full at the end).
+- **A second applier removes the limit in the key-routed pipeline:** P / I rose to 0.93 with 2 and
+  3 producers, and the lag fell to 1.6-2.5 ms, a fraction of a batch. The pipeline is then limited
+  by the producers, not by the applier. The remaining 7% is not explained by this data (shared
+  caches, the allocator and clocks all plausible).
+- **Routing by worker balances only when workers divide evenly among appliers.** With 3 workers
+  and 2 appliers one applier carries two producers (about 5.4 M samples/s, the order of magnitude
+  at which a single applier saturated in the same run) and the other one producer. Its lag stayed
+  at 31.6 ms, against 4.9 ms with 2 workers and 2 appliers, where each applier has one producer.
+  Routing by key splits every producer's groups evenly, so the load is balanced however many
+  producers there are, provided the keys are spread evenly (a hot key would overload one applier;
+  not tested).
+- **Absolute rates drifted between sessions:** producers alone with 3 workers reached 8.85 M/s in
+  this run against 6.51 M/s in the earlier one (27-36% higher on the same machine). The two
+  routes were run as separate invocations, so differences between a key row and a worker row
+  (for instance P / I 0.93 against 0.81 at 2 workers and 2 appliers) are not established; only
+  comparisons within one invocation are. The lag figures are comparable and show the imbalance
+  above.
 
 In real time the coordinator would not be the limit: this benchmark advances event time by 1 ms
 per sample at several million samples per second, thousands of times faster than real time. At
@@ -352,8 +387,8 @@ Observations:
   and Windows behaviour were not measured.
 - **Merging** was measured with one measure and four aggregates, at 8, 256 and 4,096 groups on one
   CPU single-threaded, and at 256 groups on the laptop in a live pipeline of up to 3 producers and
-  one applier. More producers, other cardinalities in the live pipeline, and servers were not
-  measured.
+  1-2 appliers. More producers or appliers, other cardinalities in the live pipeline, skewed keys,
+  and servers were not measured.
 - **Not measured:** latency distributions, cardinalities above 8,192 groups for time (only memory),
   `TDigest` throughput scaling, network ingestion, and behaviour beyond 8 threads.
 
