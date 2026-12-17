@@ -27,6 +27,13 @@
 //! the last producer has finished (lag: the time to drain the batches still queued; producer and
 //! engine teardown are not counted). Needs W + 1 free cores to say anything about scaling.
 //!
+//! **Several appliers** (`--appliers 1,2,3`, live mode): each applier owns a merging rollup and
+//! a thread. `--route worker` (default) gives every producer one fixed applier, so the same host
+//! may live in several rollups and results are combined by value when read. `--route key` makes
+//! every producer keep one engine per applier and send each host to a fixed applier, so the
+//! appliers own disjoint groups (strategy A of `docs/schema-identity-and-sharding.md`). `--verify`
+//! checks afterwards that the rollups together counted every sample.
+//!
 //! Options (all optional):
 //!   --workers 1,2,4     number of source engines to sweep
 //!   --samples N         samples per worker                      (default 300000)
@@ -35,6 +42,9 @@
 //!   --seal-every N      samples between seals                   (default 20000)
 //!   --disjoint          every worker sees its own hosts, instead of all workers sharing them
 //!   --mode M            capacity | live                         (default capacity)
+//!   --appliers 1,2      live mode: number of appliers to sweep  (default 1)
+//!   --route R           live mode: worker | key                 (default worker)
+//!   --verify            live mode: check that no sample was lost
 //!   --reps N            repetitions; medians are reported       (default 5)
 //!
 //! Rules from `docs/performance.md` apply: compare variants only within one run, read medians and
@@ -50,7 +60,10 @@ use std::time::Instant;
 
 use accreta::aggregate_set::Schema;
 use accreta::aggregates::{Count, Max, Min, Sum};
+use accreta::bucket::BucketLevel;
+use accreta::dimensions::DimensionMask;
 use accreta::engine::Engine;
+use accreta::measures::MeasureId;
 use accreta::pipeline::{RollupEngine, SealedBatch};
 use chrono::{Duration, TimeZone, Utc};
 
@@ -70,6 +83,9 @@ struct Config {
     disjoint: bool,
     mode: Mode,
     reps: usize,
+    appliers: Vec<usize>,
+    key_route: bool,
+    verify: bool,
 }
 
 fn parse() -> Config {
@@ -82,6 +98,9 @@ fn parse() -> Config {
         disjoint: false,
         mode: Mode::Capacity,
         reps: 5,
+        appliers: vec![1],
+        key_route: false,
+        verify: false,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -102,6 +121,20 @@ fn parse() -> Config {
             "--seal-every" => c.seal_every = value("--seal-every").parse().expect("number"),
             "--reps" => c.reps = value("--reps").parse().expect("number"),
             "--disjoint" => c.disjoint = true,
+            "--verify" => c.verify = true,
+            "--appliers" => {
+                c.appliers = value("--appliers")
+                    .split(',')
+                    .map(|s| s.trim().parse().expect("--appliers takes numbers"))
+                    .collect()
+            }
+            "--route" => {
+                c.key_route = match value("--route").as_str() {
+                    "worker" => false,
+                    "key" => true,
+                    other => panic!("unknown route {other}"),
+                }
+            }
             "--mode" => {
                 c.mode = match value("--mode").as_str() {
                     "capacity" => Mode::Capacity,
@@ -112,7 +145,8 @@ fn parse() -> Config {
             other => panic!("unknown option {other}"),
         }
     }
-    assert!(c.workers.iter().all(|&w| w > 0) && c.reps > 0 && c.seal_every > 0);
+    assert!(c.workers.iter().all(|&w| w > 0) && c.appliers.iter().all(|&k| k > 0));
+    assert!(c.reps > 0 && c.seal_every > 0);
     c
 }
 
@@ -158,40 +192,56 @@ fn names(cfg: &Config, worker: usize) -> Names {
 
 /// One worker's whole input, produced the same way every time. The seed differs per worker, so
 /// each worker meets the values in a different order and numbers them differently.
+///
+/// With `partitions > 1` the worker keeps one engine per partition and sends every host to a
+/// fixed one (`host index % partitions`); every engine is sealed at each seal point, so each
+/// partition receives its own gap-free sequence of batches (empty ones included).
 fn run_worker(
     schema: Schema,
     names: &Names,
     worker: usize,
     cfg: &Config,
-    mut sink: impl FnMut(SealedBatch),
-) -> Engine {
+    partitions: usize,
+    mut sink: impl FnMut(usize, SealedBatch),
+) -> Vec<Engine> {
     let t0 = Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap();
-    let mut engine = Engine::new(schema);
+    let mut engines: Vec<Engine> = (0..partitions)
+        .map(|_| Engine::new(schema.clone()))
+        .collect();
     let mut rng = Lcg(1000 + worker as u64);
     for i in 0..cfg.samples {
-        let host = &names.hosts[(rng.next() as usize) % names.hosts.len()];
+        let host_index = (rng.next() as usize) % names.hosts.len();
         let region = &names.regions[(rng.next() as usize) % names.regions.len()];
-        engine
+        engines[host_index % partitions]
             .ingest(
                 t0 + Duration::milliseconds(i as i64),
                 [(rng.next() & 63) as f64],
-                [host.as_str(), region.as_str()],
+                [names.hosts[host_index].as_str(), region.as_str()],
             )
             .expect("ingest");
         if (i + 1) % cfg.seal_every == 0 {
-            sink(engine.seal());
+            for (p, engine) in engines.iter_mut().enumerate() {
+                sink(p, engine.seal());
+            }
         }
     }
-    sink(engine.seal());
-    // Returned so that the caller drops it only after taking its timestamp.
-    engine
+    for (p, engine) in engines.iter_mut().enumerate() {
+        sink(p, engine.seal());
+    }
+    // Returned so that the caller drops them only after taking its timestamp.
+    engines
 }
 
 fn worker_batches(schema: Schema, worker: usize, cfg: &Config) -> Vec<SealedBatch> {
     let mut out = Vec::new();
-    drop(run_worker(schema, &names(cfg, worker), worker, cfg, |b| {
-        out.push(b)
-    }));
+    drop(run_worker(
+        schema,
+        &names(cfg, worker),
+        worker,
+        cfg,
+        1,
+        |_, b| out.push(b),
+    ));
     out
 }
 
@@ -276,7 +326,7 @@ fn capacity(cfg: &Config) {
                     let schema = schema();
                     let names = names(cfg, 0);
                     let start = Instant::now();
-                    let engine = run_worker(schema, &names, 0, cfg, |b| {
+                    let engine = run_worker(schema, &names, 0, cfg, 1, |_, b| {
                         black_box(&b);
                     });
                     i_times.push(start.elapsed().as_secs_f64());
@@ -350,54 +400,102 @@ fn capacity(cfg: &Config) {
 
 fn live(cfg: &Config) {
     println!(
-        "live pipeline: W producers + 1 merging applier ({} samples per worker, {} cores available)",
+        "live pipeline: W producers + K merging appliers, route by {} ({} samples per worker, {} \
+         logical cores available)",
+        if cfg.key_route { "key" } else { "worker" },
         cfg.samples,
         thread::available_parallelism().map_or(0, |n| n.get())
     );
     println!(
-        "\n{:>7} {:>13} {:>13} {:>13} {:>11}",
-        "workers", "I Msmp/s", "P Msmp/s", "P / I", "lag ms"
+        "\n{:>7} {:>8} {:>11} {:>11} {:>8} {:>9}",
+        "workers", "appliers", "I Msmp/s", "P Msmp/s", "P / I", "lag ms"
     );
     for &w in &cfg.workers {
-        let mut i_rates = Vec::new();
-        let mut p_rates = Vec::new();
-        let mut lags = Vec::new();
-        for rep in 0..cfg.reps {
-            // Alternate which one goes first.
-            for turn in 0..2 {
-                let with_applier = (turn + rep) % 2 == 1;
-                let (producers_secs, lag_secs) = run_live(cfg, w, with_applier);
-                let rate = (w * cfg.samples) as f64 / producers_secs / 1e6;
-                if with_applier {
-                    p_rates.push(rate);
-                    lags.push(lag_secs * 1e3);
-                } else {
-                    i_rates.push(rate);
+        for &k in &cfg.appliers {
+            if !cfg.key_route && k > w {
+                println!(
+                    "{w:>7} {k:>8}   skipped: --route worker needs at least as many workers as appliers"
+                );
+                continue;
+            }
+            let mut i_rates = Vec::new();
+            let mut p_rates = Vec::new();
+            let mut lags = Vec::new();
+            for rep in 0..cfg.reps {
+                // Alternate which one goes first.
+                for turn in 0..2 {
+                    let with_applier = (turn + rep) % 2 == 1;
+                    let run = run_live(cfg, w, k, with_applier);
+                    let rate = (w * cfg.samples) as f64 / run.producers_secs / 1e6;
+                    if with_applier {
+                        p_rates.push(rate);
+                        lags.push(run.lag_secs * 1e3);
+                    } else {
+                        i_rates.push(rate);
+                    }
                 }
             }
+            let i = median(&mut i_rates);
+            let p = median(&mut p_rates);
+            let lag = median(&mut lags);
+            println!(
+                "{w:>7} {k:>8} {i:>11.2} {p:>11.2} {:>7.2}x {lag:>9.1}",
+                p / i
+            );
         }
-        let i = median(&mut i_rates);
-        let p = median(&mut p_rates);
-        let lag = median(&mut lags);
-        println!("{w:>7} {i:>13.2} {p:>13.2} {:>12.2}x {lag:>11.1}", p / i);
     }
     println!(
-        "\nI = producers only (batches discarded), P = producers + merging applier, lag = time the\n\
-         applier needed after the last producer finished. With fewer than W + 1 free cores the\n\
-         threads compete and P / I says little about the engine."
+        "\nI = producers only (batches discarded), P = producers + appliers, lag = time the appliers\n\
+         needed after the last producer finished. Rates are millions of samples per second summed\n\
+         over all producers. Every producer and applier is a thread: with fewer than W + K free\n\
+         physical cores they compete, and P / I says little about the engine. With --route key,\n\
+         I also includes the producers' extra cost of keeping K engines."
     );
 }
 
-/// Returns (seconds until the slowest producer finished, seconds from the last producer
-/// finishing to the applier having applied the last batch).
-fn run_live(cfg: &Config, workers: usize, with_applier: bool) -> (f64, f64) {
-    let barrier = Arc::new(Barrier::new(workers + 2));
-    let (tx, rx) = mpsc::sync_channel::<SealedBatch>(workers * 4);
+struct LiveRun {
+    /// Seconds until the slowest producer finished.
+    producers_secs: f64,
+    /// Seconds from the last producer finishing to the last batch having been applied.
+    lag_secs: f64,
+}
 
-    let applier = {
+/// Samples counted by one rollup, over all groups.
+fn count_total(rollup: &RollupEngine) -> u64 {
+    rollup
+        .snapshot()
+        .query_range_by_value(
+            BucketLevel::Year,
+            Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
+            Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+            MeasureId(0),
+            DimensionMask::new(),
+        )
+        .expect("query")
+        .values()
+        .map(|set| set.get::<Count>().expect("count").value())
+        .sum()
+}
+
+fn run_live(cfg: &Config, workers: usize, appliers: usize, with_applier: bool) -> LiveRun {
+    let key = cfg.key_route;
+    let barrier = Arc::new(Barrier::new(workers + appliers + 1));
+
+    // One bounded channel per applier, sized by how many producers feed it.
+    let mut senders = Vec::new();
+    let mut applier_threads = Vec::new();
+    for a in 0..appliers {
+        let feeders = if key {
+            workers
+        } else {
+            (0..workers).filter(|w| w % appliers == a).count()
+        };
+        let (tx, rx) = mpsc::sync_channel::<SealedBatch>(feeders.max(1) * 4);
+        senders.push(tx);
         let barrier = barrier.clone();
         let schema = schema();
-        thread::spawn(move || {
+        let verify = cfg.verify && with_applier;
+        applier_threads.push(thread::spawn(move || {
             let mut rollup = RollupEngine::merging(schema);
             barrier.wait();
             let mut last_applied = Instant::now();
@@ -407,35 +505,40 @@ fn run_live(cfg: &Config, workers: usize, with_applier: bool) -> (f64, f64) {
                 }
                 last_applied = Instant::now();
             }
+            let counted = verify.then(|| count_total(&rollup));
             black_box(&rollup);
-            last_applied
-        })
-    };
+            (last_applied, counted)
+        }));
+    }
 
     let producers: Vec<_> = (0..workers)
         .map(|worker| {
             let barrier = barrier.clone();
-            let tx = tx.clone();
             let cfg = cfg.clone();
+            let txs: Vec<_> = if key {
+                senders.clone()
+            } else {
+                vec![senders[worker % appliers].clone()]
+            };
             thread::spawn(move || {
                 let names = names(&cfg, worker);
+                let partitions = if key { txs.len() } else { 1 };
                 barrier.wait();
                 let start = Instant::now();
-                let engine = run_worker(schema(), &names, worker, &cfg, |batch| {
-                    tx.send(batch).expect("applier is running");
+                let engines = run_worker(schema(), &names, worker, &cfg, partitions, |p, batch| {
+                    txs[p].send(batch).expect("applier is running");
                 });
                 let finished = Instant::now();
-                // Close this producer's end of the channel NOW. If it were dropped when the
-                // thread ends, the applier could not see the channel close until after the
-                // engine below (about a million small allocations) had been freed, and that
-                // teardown would be counted as applier lag.
-                drop(tx);
-                black_box(&engine);
+                // Close this producer's ends of the channels NOW. If they were dropped when the
+                // thread ends, an applier could not see its channel close until after the
+                // engines below had been freed, and that teardown would be counted as lag.
+                drop(txs);
+                black_box(&engines);
                 (finished.duration_since(start).as_secs_f64(), finished)
             })
         })
         .collect();
-    drop(tx);
+    drop(senders);
 
     barrier.wait();
     let mut producers_secs = 0.0f64;
@@ -445,11 +548,34 @@ fn run_live(cfg: &Config, workers: usize, with_applier: bool) -> (f64, f64) {
         producers_secs = producers_secs.max(secs);
         last_finished = Some(last_finished.map_or(finished, |t| t.max(finished)));
     }
-    let last_applied = applier.join().expect("applier");
-    let lag = last_finished.map_or(0.0, |t| {
-        last_applied.saturating_duration_since(t).as_secs_f64()
-    });
-    (producers_secs, lag)
+    let mut last_applied: Option<Instant> = None;
+    let mut counted_total = 0u64;
+    let mut counted_any = false;
+    for applier in applier_threads {
+        let (applied, counted) = applier.join().expect("applier");
+        last_applied = Some(last_applied.map_or(applied, |t| t.max(applied)));
+        if let Some(c) = counted {
+            counted_total += c;
+            counted_any = true;
+        }
+    }
+    if counted_any {
+        assert_eq!(
+            counted_total,
+            (workers * cfg.samples) as u64,
+            "the rollups together must have counted every sample"
+        );
+    }
+    let lag_secs = match (last_finished, last_applied) {
+        (Some(finished), Some(applied)) => {
+            applied.saturating_duration_since(finished).as_secs_f64()
+        }
+        _ => 0.0,
+    };
+    LiveRun {
+        producers_secs,
+        lag_secs,
+    }
 }
 
 fn main() {

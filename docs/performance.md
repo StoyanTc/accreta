@@ -242,6 +242,12 @@ What the data supports:
   62.5 ms), and the min-max ranges overlap. The Linux run showed no such difference, so do not
   read a trend into it.
 
+**Several appliers.** `merge_scaling` can also run K appliers (`--appliers`), either giving each
+producer one fixed applier (`--route worker`, hosts may repeat across rollups and are combined by
+value when read) or splitting the groups by key (`--route key`, every producer keeps one engine per
+applier; the rollups own disjoint groups). No results yet: they need W + K free physical cores,
+which the laptop has only up to 4 threads.
+
 In real time the coordinator would not be the limit: this benchmark advances event time by 1 ms
 per sample at several million samples per second, thousands of times faster than real time. At
 256 active groups per worker per second of event time, 0.9-1.2 million group states per second is
@@ -364,6 +370,9 @@ cargo run --release --example merge_scaling -- --workers 1,2,4,8 --reps 7
 cargo run --release --example merge_scaling -- --workers 1,4,8 --hosts 1024 --reps 5
 cargo run --release --example merge_scaling -- --mode live --workers 1,2,3 --reps 9
 cargo run --release --example merge_scaling -- --workers 1,3 --reps 7   # compare with the live plateau
+# several appliers, routed by worker (hosts may repeat across rollups) or by key (disjoint groups)
+cargo run --release --example merge_scaling -- --mode live --workers 2,3 --appliers 1,2 --route worker --reps 9
+cargo run --release --example merge_scaling -- --mode live --workers 2,3 --appliers 1,2 --route key --reps 9 --verify
 cargo bench -p accreta --bench engine_bench -- rollup_apply
 
 # Single-thread cost split and allocations per phase

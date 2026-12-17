@@ -32,7 +32,7 @@ All notable changes to the Accreta project are documented here.
 - `SealedBatch::group_count`: the number of dimension groups a batch asks the rollup to fold, for
   sizing the work of a batch next to `delta_count`.
 - Benchmarks (phase 6): `examples/merge_scaling.rs` (coordinator capacity per group and workers
-  served, plus a live producers-and-applier mode), and a `rollup_apply` group in
+  served, plus a live producers-and-appliers mode with `--appliers` and `--route worker|key`), and a `rollup_apply` group in
   `benches/engine_bench.rs`. Results and caveats are in `docs/performance.md`.
 
 #### Unchanged

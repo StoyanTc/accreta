@@ -404,3 +404,86 @@ fn snapshots_taken_before_a_merge_are_not_affected() {
     assert_eq!(before.resolve_dimension_value(DimensionId(0), 1), None);
     assert_eq!(totals(&rollup).len(), 2);
 }
+
+/// Several merging rollups, each fed by some of the engines, answer a query together: their
+/// results are added by value. Two ways of splitting the work must agree with one worker.
+#[test]
+fn several_rollups_combined_by_value_equal_one_worker() {
+    fn add(into: &mut Totals, from: Totals) {
+        for (key, (sum, count)) in from {
+            let entry = into.entry(key).or_default();
+            entry.0 += sum;
+            entry.1 += count;
+        }
+    }
+
+    for seed in 1..=4u64 {
+        let mut rng = Lcg(seed);
+        let (workers, rollups) = (4usize, 3usize);
+        let samples: Vec<(usize, Obs)> = (0..1200i64)
+            .map(|i| {
+                (
+                    rng.below(workers),
+                    obs(
+                        i,
+                        HOSTS[rng.below(HOSTS.len())],
+                        REGIONS[rng.below(REGIONS.len())],
+                        rng.below(100) as f64,
+                    ),
+                )
+            })
+            .collect();
+        let all: Vec<Obs> = samples.iter().map(|(_, o)| o.clone()).collect();
+        let expected = oracle(&all);
+
+        // (a) Route by worker: every worker's engine is assigned to one rollup, so the same host
+        // can appear in several rollups.
+        let mut engines: Vec<Engine> = (0..workers).map(|_| Engine::new(schema())).collect();
+        for (w, o) in &samples {
+            feed(&mut engines[*w], std::slice::from_ref(o));
+        }
+        let mut by_worker: Vec<RollupEngine> = (0..rollups)
+            .map(|_| RollupEngine::merging(schema()))
+            .collect();
+        for (w, engine) in engines.iter_mut().enumerate() {
+            by_worker[w % rollups].apply(engine.seal()).unwrap();
+        }
+        let mut combined = Totals::new();
+        for rollup in &by_worker {
+            add(&mut combined, totals(rollup));
+        }
+        assert_eq!(combined, expected, "route by worker, seed {seed}");
+
+        // (b) Route by key: every worker keeps one engine per rollup and sends each host to a
+        // fixed rollup, so no host is in more than one rollup.
+        let mut engines: Vec<Vec<Engine>> = (0..workers)
+            .map(|_| (0..rollups).map(|_| Engine::new(schema())).collect())
+            .collect();
+        for (w, o) in &samples {
+            let partition = HOSTS.iter().position(|h| *h == o.host).unwrap() % rollups;
+            feed(&mut engines[*w][partition], std::slice::from_ref(o));
+        }
+        let mut by_key: Vec<RollupEngine> = (0..rollups)
+            .map(|_| RollupEngine::merging(schema()))
+            .collect();
+        for worker_engines in engines.iter_mut() {
+            for (p, engine) in worker_engines.iter_mut().enumerate() {
+                by_key[p].apply(engine.seal()).unwrap();
+            }
+        }
+        let mut combined = Totals::new();
+        for rollup in &by_key {
+            add(&mut combined, totals(rollup));
+        }
+        assert_eq!(combined, expected, "route by key, seed {seed}");
+
+        // Each host lives in exactly one rollup.
+        let host_sets: Vec<std::collections::HashSet<String>> = by_key
+            .iter()
+            .map(|r| totals(r).keys().map(|k| k[0].clone()).collect())
+            .collect();
+        let union: std::collections::HashSet<&String> = host_sets.iter().flatten().collect();
+        let total: usize = host_sets.iter().map(|h| h.len()).sum();
+        assert_eq!(total, union.len(), "key routing keeps hosts disjoint");
+    }
+}
