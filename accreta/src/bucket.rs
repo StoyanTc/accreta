@@ -360,6 +360,44 @@ impl Bucket {
         }
     }
 
+    /// Consume this bucket, translating every group key through `remap` (one table per
+    /// dimension, indexed by the source's local value id) and, if `rebase` is given, re-pointing
+    /// every aggregate set at that schema instance. Only the groups are carried over: this is
+    /// for contributions that are about to be merged into another bucket.
+    ///
+    /// # Panics
+    ///
+    /// If a key refers to a value id the table has no entry for (a batch that does not belong
+    /// to the dictionary the table was built from).
+    pub(crate) fn into_remapped(
+        self,
+        remap: &[Vec<DimensionValueId>],
+        rebase: Option<&Schema>,
+    ) -> Bucket {
+        let mut out = Bucket::new(self.level, self.start);
+        out.groups.reserve(self.groups.len());
+        for (key, mut sets) in self.groups {
+            debug_assert_eq!(key.values().len(), remap.len());
+            let values = key
+                .values()
+                .iter()
+                .zip(remap)
+                .map(|(&id, table)| {
+                    *table
+                        .get(id as usize)
+                        .expect("contribution refers to a value its source never exported")
+                })
+                .collect();
+            if let Some(schema) = rebase {
+                for set in &mut sets {
+                    set.rebase(schema);
+                }
+            }
+            out.groups.insert(DimensionKey::from_values(values), sets);
+        }
+        out
+    }
+
     /// Merge all dimension groups from another bucket.
     ///
     /// The dimension key is preserved unchanged. This is what makes the

@@ -60,7 +60,9 @@ use thiserror::Error;
 
 use crate::aggregate_set::{AggregateSet, Schema};
 use crate::bucket::{Bucket, BucketLevel};
-use crate::dimensions::{DimensionId, DimensionKey, DimensionMask, DimensionValueId};
+use crate::dimensions::{
+    DictionaryMap, DimensionId, DimensionKey, DimensionMask, DimensionValueId,
+};
 use crate::errors::SchemaError;
 use crate::level_ops;
 use crate::measures::MeasureId;
@@ -277,6 +279,26 @@ impl DictView {
     }
 }
 
+/// What a merging rollup knows about one source engine.
+#[derive(Debug, Clone)]
+struct SourceState {
+    /// The schema instance of the source's batches, verified compatible with the rollup's.
+    schema: Schema,
+    next_seq: u64,
+    /// Per dimension, indexed by the source's local value id: the id in the rollup's dictionary.
+    remap: Vec<Vec<DimensionValueId>>,
+    /// `true` while every local id equals its rollup id, so contributions need no translation.
+    identity: bool,
+}
+
+/// Bookkeeping of a [`RollupEngine::merging`] rollup: one [`SourceState`] per engine, and the
+/// lookup that gives each distinct value one id in the rollup's own dictionary.
+#[derive(Debug, Clone)]
+struct MergeState {
+    sources: HashMap<SourceId, SourceState>,
+    interners: Vec<DictionaryMap<String, DimensionValueId>>,
+}
+
 type Levels = Vec<TimeMap<Arc<Bucket>>>;
 
 /// An immutable, consistent view of a [`RollupEngine`]: every level reflects exactly the same
@@ -399,6 +421,8 @@ pub struct RollupEngine {
     /// The engine whose dictionary the view replicates; set by the first applied batch.
     source: Option<SourceId>,
     next_seq: u64,
+    /// `Some` for a [`RollupEngine::merging`] rollup, which folds batches from many engines.
+    merge: Option<Box<MergeState>>,
     stats: RollupStats,
 }
 
@@ -430,12 +454,60 @@ impl RollupEngine {
             floors: [None; BucketLevel::ALL.len()],
             source: None,
             next_seq: 0,
+            merge: None,
             stats: RollupStats::default(),
+        }
+    }
+
+    /// A fold target for batches from **any number of engines**, keeping every bucket forever.
+    ///
+    /// Each engine numbers its dimension values independently, so this rollup keeps a
+    /// dictionary of its own and translates every batch's ids into it as the batch is applied
+    /// (the *dictionary remapping* of the design document). Contributions for the same logical
+    /// value from different engines therefore land in the same group.
+    ///
+    /// Engines may have been built from independently constructed schemas, as long as those
+    /// are [compatible](Schema::is_compatible_with) with `schema`. Batches of each engine must
+    /// still be applied in the order that engine sealed them; batches of different engines may
+    /// be interleaved in any order. The ids in this rollup's snapshots belong to this rollup's
+    /// dictionary, not to any engine's: read results with
+    /// [`resolve_dimension_value`](RollupSnapshot::resolve_dimension_value) or
+    /// [`query_range_by_value`](RollupSnapshot::query_range_by_value).
+    ///
+    /// A single-engine rollup ([`RollupEngine::new`]) does no translation and is cheaper; use
+    /// this one only when several engines feed it.
+    pub fn merging(schema: Schema) -> Self {
+        Self::merging_with_retention(schema, Retention::new())
+    }
+
+    /// Like [`RollupEngine::merging`], discarding buckets per `retention` on
+    /// [`RollupEngine::prune`].
+    pub fn merging_with_retention(schema: Schema, retention: Retention) -> Self {
+        let dimension_count = schema.dimension_count();
+        let mut rollup = Self::with_retention(schema, retention);
+        rollup.merge = Some(Box::new(MergeState {
+            sources: HashMap::new(),
+            interners: vec![DictionaryMap::default(); dimension_count],
+        }));
+        rollup
+    }
+
+    /// `true` for a rollup built with [`RollupEngine::merging`].
+    pub fn is_merging(&self) -> bool {
+        self.merge.is_some()
+    }
+
+    /// How many engines have had a batch applied: at most one unless the rollup is merging.
+    pub fn source_count(&self) -> usize {
+        match &self.merge {
+            Some(merge) => merge.sources.len(),
+            None => usize::from(self.source.is_some()),
         }
     }
 
     /// The engine this `RollupEngine` is bound to: the source of the first batch applied, or
     /// `None` before any batch has been applied. Later batches must come from the same source.
+    /// Always `None` for a [merging](RollupEngine::merging) rollup, which has no single source.
     pub fn source(&self) -> Option<SourceId> {
         self.source
     }
@@ -468,6 +540,9 @@ impl RollupEngine {
     /// a level whose retention has already moved past its bucket, exactly like
     /// [`Engine::rollup`](crate::engine::Engine::rollup).
     pub fn apply(&mut self, batch: SealedBatch) -> Result<ApplyReport, ApplyError> {
+        if self.merge.is_some() {
+            return self.apply_merging(batch);
+        }
         if !batch.schema.same_as(&self.view.schema) {
             return Err(ApplyError::SchemaMismatch);
         }
@@ -493,17 +568,116 @@ impl RollupEngine {
             }
         }
 
-        let seq = batch.seq;
         self.source = Some(batch.source);
         for update in batch.dictionary {
             self.view.dictionary.push(update);
         }
 
+        let report = self.fold_deltas(batch.seq, &batch.deltas);
+        self.next_seq += 1;
+        Ok(report)
+    }
+
+    /// [`RollupEngine::apply`] for a merging rollup: validate everything first, then translate
+    /// the batch's dictionary and contributions into this rollup's dictionary.
+    fn apply_merging(&mut self, batch: SealedBatch) -> Result<ApplyReport, ApplyError> {
+        let dimension_count = self.view.schema.dimension_count();
+        let merge = self
+            .merge
+            .as_mut()
+            .expect("apply_merging is only called on a merging rollup");
+
+        // A schema that is another instance must be verified compatible, and its aggregate sets
+        // re-pointed at ours before they can be merged into our buckets.
+        let known = merge.sources.get(&batch.source);
+        let foreign = !batch.schema.same_instance(&self.view.schema);
+        if foreign
+            && !known.is_some_and(|state| batch.schema.same_instance(&state.schema))
+            && !batch.schema.is_compatible_with(&self.view.schema)
+        {
+            return Err(ApplyError::SchemaMismatch);
+        }
+        let expected_seq = known.map_or(0, |state| state.next_seq);
+        if batch.seq != expected_seq {
+            return Err(ApplyError::OutOfOrder {
+                expected: expected_seq,
+                got: batch.seq,
+            });
+        }
+        for update in &batch.dictionary {
+            let dimension = update.dimension.0 as usize;
+            let known_len = known
+                .and_then(|state| state.remap.get(dimension))
+                .map_or(0, Vec::len);
+            if dimension >= dimension_count || update.first_id as usize != known_len {
+                return Err(ApplyError::DictionaryGap {
+                    dimension: update.dimension.0,
+                });
+            }
+        }
+
+        // Nothing below can fail: the batch is valid, so it is applied as a whole.
+        let state = merge
+            .sources
+            .entry(batch.source)
+            .or_insert_with(|| SourceState {
+                schema: batch.schema.clone(),
+                next_seq: 0,
+                remap: vec![Vec::new(); dimension_count],
+                identity: true,
+            });
+        let mut new_names: Vec<Vec<String>> = vec![Vec::new(); dimension_count];
+        for update in batch.dictionary {
+            let dimension = update.dimension.0 as usize;
+            for name in update.names {
+                let id = match merge.interners[dimension].get(&name) {
+                    Some(&id) => id,
+                    None => {
+                        let id = (self.view.dictionary.len(dimension) + new_names[dimension].len())
+                            as DimensionValueId;
+                        merge.interners[dimension].insert(name.clone(), id);
+                        new_names[dimension].push(name);
+                        id
+                    }
+                };
+                if id as usize != state.remap[dimension].len() {
+                    state.identity = false;
+                }
+                state.remap[dimension].push(id);
+            }
+        }
+        for (dimension, names) in new_names.into_iter().enumerate() {
+            if !names.is_empty() {
+                self.view.dictionary.push(DictionaryUpdate {
+                    dimension: DimensionId(dimension as u8),
+                    first_id: self.view.dictionary.len(dimension) as DimensionValueId,
+                    names,
+                });
+            }
+        }
+
+        let deltas: Vec<Bucket> = if foreign || !state.identity {
+            let rebase = foreign.then_some(&self.view.schema);
+            batch
+                .deltas
+                .into_iter()
+                .map(|delta| delta.into_remapped(&state.remap, rebase))
+                .collect()
+        } else {
+            batch.deltas
+        };
+        state.next_seq += 1;
+
+        Ok(self.fold_deltas(batch.seq, &deltas))
+    }
+
+    /// Fold already-validated contributions into every level, each exactly once.
+    fn fold_deltas(&mut self, seq: u64, deltas: &[Bucket]) -> ApplyReport {
         let mut report = ApplyReport {
             seq,
             ..ApplyReport::default()
         };
-        for delta in &batch.deltas {
+        for delta in deltas {
             let mut folded = false;
             for level in BucketLevel::ALL {
                 let start = level.truncate(delta.start());
@@ -526,11 +700,10 @@ impl RollupEngine {
             }
         }
 
-        self.next_seq += 1;
         self.stats.batches += 1;
         self.stats.deltas_folded += report.deltas_folded as u64;
         self.stats.deltas_dropped += report.deltas_dropped as u64;
-        Ok(report)
+        report
     }
 
     /// Discard buckets older than each level's [`Retention`] window, measured from the newest

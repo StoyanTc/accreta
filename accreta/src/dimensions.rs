@@ -159,6 +159,10 @@ impl std::borrow::Borrow<[DimensionValueId]> for DimensionKey {
 
 impl DimensionKey {
     /// Build a key from a slice of per-dimension values.
+    pub(crate) fn from_values(values: Vec<DimensionValueId>) -> Self {
+        Self { values }
+    }
+
     pub(crate) fn from_slice(values: &[DimensionValueId]) -> Self {
         Self {
             values: values.to_vec(),

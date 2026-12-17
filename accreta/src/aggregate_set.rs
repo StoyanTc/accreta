@@ -426,6 +426,13 @@ impl AggregateSet {
         }
     }
 
+    /// Re-point this set at `schema`, an instance the caller has verified to be
+    /// [compatible](Schema::is_compatible_with) with the one it was built from. The states are
+    /// positional and unchanged; afterwards the set can be merged with sets built from `schema`.
+    pub(crate) fn rebase(&mut self, schema: &Schema) {
+        self.schema = schema.clone();
+    }
+
     /// Merge two sets into a brand new one, leaving both inputs untouched.
     pub fn merged(&self, other: &AggregateSet) -> AggregateSet {
         let mut out = self.clone();
