@@ -4,6 +4,67 @@ All notable changes to the Accreta project are documented here.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-17
+
+### Core (`accreta`)
+
+#### Added
+
+- **Merging rollups with dictionary remapping** (phase 4 of `docs/schema-identity-and-sharding.md`).
+  `RollupEngine::merging` (and `merging_with_retention`) builds a rollup that folds batches from
+  any number of engines. Every engine numbers its dimension values independently, so the rollup
+  keeps a dictionary of its own and translates each batch's ids into it as the batch is applied;
+  contributions for the same logical value from different engines land in the same group.
+  `RollupEngine::is_merging` and `RollupEngine::source_count` report its state.
+  - Engines may be built from independently constructed schemas, provided they are
+    `is_compatible_with` the rollup's. Incompatible batches fail with `ApplyError::SchemaMismatch`
+    before anything is changed.
+  - Each engine's batches must still be applied in the order it sealed them
+    (`ApplyError::OutOfOrder` is reported per engine); batches of different engines may be
+    interleaved in any order, with the same result.
+  - A batch is applied as a whole or not at all.
+  - A source whose ids already match the rollup's (typically the first one) is folded without
+    translation.
+  - The ids in a merging rollup's snapshots belong to the rollup's dictionary. Read them with
+    `resolve_dimension_value` or the `*_by_value` queries.
+- `tests/multi_source_merge.rs`: the correctness tests listed in the design document, including a
+  randomized comparison of N workers against a brute-force oracle over several merge orders.
+- `SealedBatch::group_count`: the number of dimension groups a batch asks the rollup to fold, for
+  sizing the work of a batch next to `delta_count`.
+- Benchmarks (phase 6): `examples/merge_scaling.rs` (coordinator capacity per group and workers
+  served, plus a live producers-and-appliers mode with `--appliers` and `--route worker|key`), and a `rollup_apply` group in
+  `benches/engine_bench.rs`. Results and caveats are in `docs/performance.md`.
+
+- Examples `schema_identity` and `merging_engines`, and rustdoc examples on `Schema::id`,
+  `Schema::is_compatible_with` and `RollupEngine::merging` (compiled by `cargo test`).
+- A CI workflow (`.github/workflows/ci.yml`): tests on Linux and Windows, a build on the minimum
+  supported Rust version, clippy and rustfmt, and rustdoc with warnings denied.
+
+#### Changed
+
+- **Minimum supported Rust version is now 1.89** on every crate (the core declared 1.85, which it
+  has not built with since it started using `if let` chains; the bindings declared none). 1.89 is
+  the oldest toolchain the whole workspace was built and checked with. The workspace resolver is
+  now `3`, so dependency updates respect it.
+
+#### Unchanged
+
+- `RollupEngine::new` still folds exactly one engine, does no translation, and still requires the
+  same `Schema` instance. `AggregateSet::merge` is unchanged.
+
+### Bindings
+
+Updated to `0.3.5`. Bump the pinned `accreta` version to `0.7.0`. No binding source changes; the
+merging rollup is not exposed through the bindings. `accreta-py` now requires PyO3 `0.29.3`, which
+fixes `clippy::clone_on_copy` warnings that `#[pyclass(from_py_object)]` on `Copy` classes
+triggered under `-D warnings`.
+
+### Metrics (`accreta-metrics`)
+
+Released as `0.3.5`. Updated the `accreta` dependency to `0.7.0`; no changes to the HTTP API.
+
+---
+
 ## [0.6.0] - 2026-12-15
 
 ### Core (`accreta`)

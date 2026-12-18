@@ -1,6 +1,6 @@
 # Performance and memory
 
-Measured in December 2026 on accreta 0.5.1 (see the [CHANGELOG](../CHANGELOG.md)). The numbers are indicative, not guarantees: they come from two
+Measured in December 2026 on accreta 0.5.1; the section on [merging several engines](#merging-several-engines) on accreta 0.7.0 (see the [CHANGELOG](../CHANGELOG.md)). The numbers are indicative, not guarantees: they come from two
 specific machines and a synthetic workload (see [Limits of this data](#limits-of-this-data)).
 
 ## Summary
@@ -11,8 +11,16 @@ specific machines and a synthetic workload (see [Limits of this data](#limits-of
   of samples. A group costs about 0.4 KB of real memory with four aggregates.
 - **Scaling** to the physical core count is good; SMT adds roughly 30-36% on top. We found no
   shared-state bottleneck in the engine or in the seal/apply pipeline.
-- **The fold side is free** at the tested sizes: producers plus appliers ran as fast as producers
-  alone (within noise).
+- **The fold side is free** at the tested sizes when each shard has its own applier: producers
+  plus appliers ran as fast as producers alone (within noise). A single applier merging several
+  engines is a different case; see below.
+- **Merging several engines** into one rollup costs up to 22% more per group folded than folding one
+  engine (up to 48% with 8 workers whose hosts do not overlap). One merging coordinator folds
+  roughly 1-3 million group states per second on one CPU; how many workers that serves depends on
+  how many groups each worker produces per second of event time. In the live pipeline on the
+  4-core laptop, one applier saturated at about 5 million samples per second (about 1.2 million
+  group states per second): with 3 producers the pipeline ran at 0.78x of producers alone. A
+  second applier, with groups split by key, brought that to 0.93x.
 - **Measure carefully.** On a laptop, two runs of the same binary differed by 15-40%. Compare
   variants only when they are interleaved in the same process (see [Method](#method)).
 
@@ -125,6 +133,162 @@ affect the comparisons above, because all variants in an `--ab` run share one bi
 Explanations we believe but did not test: the efficiency gap to ideal at 4 threads is mostly the
 CPU lowering its clock when all cores are busy (a laptop part), plus shared cache.
 
+## Merging several engines
+
+Measured on accreta 0.7.0, Linux, 1 CPU (the machine used for the single-thread numbers), with
+`merge_scaling` in its default `capacity` mode: batches are produced first, then one thread folds
+them into a `RollupEngine::merging` rollup. Variants are interleaved in one process (7
+repetitions, medians). Every worker has its own `Schema` instance and meets the hosts in a
+different order, so every batch is translated. One measure, four aggregates, 300,000 samples per
+worker, a batch every 20,000 samples. `S` is the baseline: one engine into `RollupEngine::new`.
+
+**Cost per group state folded** (each fold touches all seven levels), nanoseconds:
+
+| Groups per second of event time | S (one engine) | 1 worker | 4 workers | 8 workers |
+|---|---|---|---|---|
+| 8 (4 hosts x 2 regions) | 315 | 361 (1.14x) | 307 (0.97x) | 295 (0.94x) |
+| 256 (64 x 4), shared hosts | 422 | 514 (1.22x) | 510 (1.21x) | 505 (1.20x) |
+| 256 (64 x 4), disjoint hosts | 402 | 463 (1.15x) | 538 (1.34x) | 595 (1.48x) |
+| 4,096 (1,024 x 4), shared hosts | 974 | 1,169 (1.20x) | 1,032 (1.06x) | 1,173 (1.20x) |
+
+What the data supports:
+
+- **Merging costs between 6% less and 22% more than a single engine** when workers share their
+  hosts. The price is
+  re-pointing each aggregate set at the rollup's schema and translating its keys; with the same
+  `Schema` instance and no translation needed, the difference was 7-10 microseconds per rollup
+  (interleaved, 200 repetitions), which is the cost of interning the first dictionary.
+- **The cost per group does not grow with the number of workers** when hosts are shared, so the
+  merge work is linear in the groups folded. Nothing superlinear showed up in the dictionary or
+  the remap tables.
+- **Disjoint hosts cost more** (1.48x at 8 workers): the rollup holds 8 times as many groups per
+  bucket, so its buckets are larger and cache behaviour worsens.
+- **Cost per group depends on the cardinality of the buckets it lands in** (295 ns at 8 groups,
+  about 1,170 ns at 4,096), not on the number of workers.
+
+**What one coordinator can serve.** A coordinator folds about 1 / (ns per group) group states per
+second: roughly 3 million at 8 groups, 2.0 million at 256 and 0.9 million at 4,096 on this CPU.
+A worker contributes one group state per active group per second of *event time*. So in real time
+one coordinator serves about (capacity / groups per worker per second) workers: with 256 active
+groups per worker, 2.0 M / 256, roughly 7,700 workers on one core.
+
+The benchmark does not run in real time: it advances event time by 1 ms per sample while ingesting
+at 5 million samples per second, which is about 5,000 times faster than real time. Measured at
+that speed, the ratio of coordinator rate to producer rate (`producers` in the output) was 28 to
+35 workers at 8 groups, 1.2 to 1.5 at 256 groups and 0.4 to 0.5 at 4,096. This is the case of
+replaying or back-filling history. It says that **with sparse groups, one coordinator cannot keep
+up with even one producer running at full speed**, because an engine pre-aggregates only what
+falls into the same group and second.
+
+Consequences:
+
+- Seal size does not change the coordinator's work: contributions are per `Second` bucket and
+  group, so larger batches only save per-batch overhead. (By construction; not measured with
+  different seal sizes.)
+- If one coordinator is not enough, partition by key so that each coordinator owns a disjoint set
+  of groups (strategy A in the [design document](./schema-identity-and-sharding.md)) and run
+  several merging rollups in parallel. Merging rollups need no coordination with each other.
+
+**A caveat about Criterion.** `cargo bench -- rollup_apply` tracks each variant over time, but it
+runs the variants one after another. In one run `merging_same_schema_instance` looked 31% slower
+than `single_engine`; interleaved in one process, the gap was 7-10 microseconds (2-3%). Do not
+compare variants across a Criterion run; use `merge_scaling` for that.
+
+### On the 4-core laptop (Windows)
+
+The same two measurements on the Core i7-1165G7 (4 cores / 8 threads), 300,000 samples per
+worker, 64 hosts x 4 regions with shared hosts. The live run used at most 3 producers, so that
+every thread had a core of its own. Medians; 7 and 9 repetitions.
+
+`capacity` mode (one thread, no contention):
+
+| | ms | min-max | ns/group | vs S | M samples/s | producers |
+|---|---|---|---|---|---|---|
+| S (single engine) | 57.6 | | 765 | | | |
+| M, 1 worker | 80.2 | 69-96 | 1,065 | 1.39x | 3.74 | 1.4 |
+| M, 3 workers | 187.6 | 170-223 | 831 | 1.09x | 4.80 | 1.8 |
+
+(one producer alone ingests 2.70 M samples/s in the same run.)
+
+`live` mode (W producers plus one merging applier, bounded channel of 4 batches per worker):
+
+| Workers | I: producers only | P: with the applier | P / I | lag |
+|---|---|---|---|---|
+| 1 | 3.04 | 3.02 | 0.99x | 4.4 ms |
+| 2 | 5.79 | 4.98 | 0.86x | 29.8 ms |
+| 3 | 6.51 | 5.07 | 0.78x | 38.7 ms |
+
+Rates are millions of samples per second summed over all producers.
+
+What the data supports:
+
+- **One applier is the limit above about 2 producers.** The pipeline plateaus at 5.0-5.1 M
+  samples/s with 2 and 3 producers, which is what the applier achieved on its own in `capacity`
+  mode (3.7-4.8 M samples/s, equivalent to about 1 / 831 ns, or 1.2 million group states per
+  second). Producers alone would reach 5.8 and 6.5 M samples/s; the bounded channel filled and
+  held them back.
+- **The lag shows the same thing.** With 1 producer the applier needed 4.4 ms after the last
+  producer finished, about one batch (a batch is about 4,700 groups, roughly 4-5 ms to fold). With
+  2 and 3 producers it needed 30-39 ms, about 7-9 queued batches out of the 8 and 12 the channel
+  holds: the queue was nearly full at the end.
+- **The cost is back-pressure, not engine overhead.** With 1 producer, which the applier keeps
+  up with, P / I was 0.99x.
+- **Producer scaling on its own** was 1.90x at 2 and 2.14x at 3 producers (95% and 71%), in line
+  with the shard-scaling results above. An earlier run of the same binary gave 1.61x and 2.04x;
+  treat differences of this size between runs as noise.
+- **Laptop versus the Linux machine:** the coordinator folds a group state in 765-1,065 ns here
+  against about 510 ns on the Linux machine at the same 256 groups per second. This run did not
+  isolate the cause (Windows heap versus glibc allocator, clocks and CPU model all differ).
+- **`M` for 1 worker versus 3 workers** differed by 28% in time per worker (80.2 ms against
+  62.5 ms), and the min-max ranges overlap. The Linux run showed no such difference, so do not
+  read a trend into it.
+
+**Several appliers.** `merge_scaling` can also run K appliers (`--appliers`), either giving each
+producer one fixed applier (`--route worker`; hosts may repeat across rollups and are combined by
+value when read) or splitting the groups by key (`--route key`; every producer keeps one engine
+per applier and the rollups own disjoint groups). On the laptop, with 2 and 3 producers and 1 and
+2 appliers (4 and 5 threads, 9 repetitions, `--verify` on the key-routed run), rates in millions
+of samples per second summed over all producers:
+
+| Route | Workers | Appliers | I | P | P / I | lag |
+|---|---|---|---|---|---|---|
+| key | 2 | 1 | 6.68 | 5.49 | 0.82x | 28.2 ms |
+| key | 2 | 2 | 7.07 | 6.55 | 0.93x | 1.6 ms |
+| key | 3 | 1 | 8.85 | 6.43 | 0.73x | 34.0 ms |
+| key | 3 | 2 | 7.82 | 7.30 | 0.93x | 2.5 ms |
+| worker | 2 | 1 | 7.22 | 5.38 | 0.75x | 26.8 ms |
+| worker | 2 | 2 | 7.35 | 5.98 | 0.81x | 4.9 ms |
+| worker | 3 | 1 | 8.86 | 6.55 | 0.74x | 34.4 ms |
+| worker | 3 | 2 | 8.08 | 6.97 | 0.86x | 31.6 ms |
+
+What the data supports:
+
+- **One applier was the limit in every row with K = 1** (P / I 0.73-0.82, lag 27-34 ms: the
+  queue was full at the end).
+- **A second applier removes the limit in the key-routed pipeline:** P / I rose to 0.93 with 2 and
+  3 producers, and the lag fell to 1.6-2.5 ms, a fraction of a batch. The pipeline is then limited
+  by the producers, not by the applier. The remaining 7% is not explained by this data (shared
+  caches, the allocator and clocks all plausible).
+- **Routing by worker balances only when workers divide evenly among appliers.** With 3 workers
+  and 2 appliers one applier carries two producers (about 5.4 M samples/s, the order of magnitude
+  at which a single applier saturated in the same run) and the other one producer. Its lag stayed
+  at 31.6 ms, against 4.9 ms with 2 workers and 2 appliers, where each applier has one producer.
+  Routing by key splits every producer's groups evenly, so the load is balanced however many
+  producers there are, provided the keys are spread evenly (a hot key would overload one applier;
+  not tested).
+- **Absolute rates drifted between sessions:** producers alone with 3 workers reached 8.85 M/s in
+  this run against 6.51 M/s in the earlier one (27-36% higher on the same machine). The two
+  routes were run as separate invocations, so differences between a key row and a worker row
+  (for instance P / I 0.93 against 0.81 at 2 workers and 2 appliers) are not established; only
+  comparisons within one invocation are. The lag figures are comparable and show the imbalance
+  above.
+
+In real time the coordinator would not be the limit: this benchmark advances event time by 1 ms
+per sample at several million samples per second, thousands of times faster than real time. At
+256 active groups per worker per second of event time, 0.9-1.2 million group states per second is
+about 3,700-4,700 workers on one core. The result describes replaying or back-filling history, and
+workloads whose groups are sparse (see the density table above).
+
 ## Snapshots
 
 `RollupEngine::snapshot()` returns an immutable view that readers can hold without blocking the
@@ -205,6 +369,9 @@ Observations:
 - Take `RollupEngine` snapshots at a modest rate (every few applies or less) and drop them when
   readers are done. Taking one is O(1); keeping one alive makes the next apply copy the open
   buckets (about 1.5x the cost of an apply).
+- Size a merging coordinator with `merge_scaling` on your own group counts: it folds roughly one
+  group state per 300-1,200 ns per core on Linux and 770-1,070 ns on the laptop at 256 groups, and
+  the groups per second of event time decide how many workers one core serves. Past that, partition by key and run several merging rollups.
 - Keep `TDigest` on coarser periods or on measures with few groups.
 - Enable `fast-dictionary-hash` only for trusted dimension values.
 
@@ -218,6 +385,10 @@ Observations:
   eight-thread numbers across runs are not comparable. The comparisons inside one `--ab` run are.
 - **Memory** was measured as live requested bytes on Linux; peak memory, fragmentation under churn
   and Windows behaviour were not measured.
+- **Merging** was measured with one measure and four aggregates, at 8, 256 and 4,096 groups on one
+  CPU single-threaded, and at 256 groups on the laptop in a live pipeline of up to 3 producers and
+  1-2 appliers. More producers or appliers, other cardinalities in the live pipeline, skewed keys,
+  and servers were not measured.
 - **Not measured:** latency distributions, cardinalities above 8,192 groups for time (only memory),
   `TDigest` throughput scaling, network ingestion, and behaviour beyond 8 threads.
 
@@ -228,6 +399,16 @@ Observations:
 cargo run --release --example shard_scaling -- --ab --prune --shards 1,2,4 --reps 9
 cargo run --release --example shard_scaling -- --mode ingest --prune --shards 1,2,4,8 --reps 5
 cargo run --release --example shard_scaling -- --mode pipeline --prune --shards 1,2,3,4 --reps 5
+
+# Merging several engines: coordinator capacity (single thread), then the live pipeline
+cargo run --release --example merge_scaling -- --workers 1,2,4,8 --reps 7
+cargo run --release --example merge_scaling -- --workers 1,4,8 --hosts 1024 --reps 5
+cargo run --release --example merge_scaling -- --mode live --workers 1,2,3 --reps 9
+cargo run --release --example merge_scaling -- --workers 1,3 --reps 7   # compare with the live plateau
+# several appliers, routed by worker (hosts may repeat across rollups) or by key (disjoint groups)
+cargo run --release --example merge_scaling -- --mode live --workers 2,3 --appliers 1,2 --route worker --reps 9
+cargo run --release --example merge_scaling -- --mode live --workers 2,3 --appliers 1,2 --route key --reps 9 --verify
+cargo bench -p accreta --bench engine_bench -- rollup_apply
 
 # Single-thread cost split and allocations per phase
 cargo run --release --example phase_cost

@@ -45,7 +45,7 @@ no-op.
 
 ```toml
 [dependencies]
-accreta = "0.6"
+accreta = "0.7"
 ```
 
 ### Cargo features
@@ -203,11 +203,63 @@ where correctness depends on it, exchange `Schema::descriptor()` too and compare
 instantiation of a generic one included) its own `NAME`, and override
 `Aggregator::canonical_config` for any setting that changes its results.
 
+```rust
+let a = build_schema("latency");
+let twin = build_schema("latency");          // built independently
+
+assert!(!a.same_instance(&twin));            // two allocations ...
+assert!(a.is_compatible_with(&twin));        // ... with the same definition
+assert_eq!(a.id(), twin.id());               // and the same 64-character hex id
+assert!(!a.is_compatible_with(&build_schema("bytes"))); // a renamed measure is a different schema
+```
+
+A custom aggregate takes part by declaring `const VERSION` (and, for any setting that changes its
+results, `canonical_config()`); changing the version makes the schema a different one. The full,
+runnable version is `examples/schema_identity.rs`.
+
 Dimension value ids are local to the `Engine` that issued them, so a `RollupEngine` folds
 batches from exactly one engine: it binds to the `SourceId` of the first batch it applies and
 returns `ApplyError::SourceMismatch` for batches from any other engine, even one built from the
 same schema. To use several cores, run one `Engine`/`RollupEngine` pair per shard and combine the
-results by value.
+results by value, or merge the shards into one rollup as described next.
+
+### Merging several engines into one rollup
+
+`RollupEngine::merging(schema)` folds batches from any number of engines. It keeps a dictionary of
+its own and translates every batch's dimension ids into it as the batch is applied, so the same
+logical value from different engines ends up in the same group:
+
+```rust
+// Two workers, each with its own engine and an independently built schema; they meet the hosts
+// in a different order, so each numbers them differently.
+let mut worker_a = Engine::new(schema());
+let mut worker_b = Engine::new(schema());
+// ... ingest samples into each ...
+
+let mut rollup = RollupEngine::merging(schema());
+rollup.apply(worker_a.seal())?;   // batches of one engine in the order it sealed them;
+rollup.apply(worker_b.seal())?;   // different engines may be interleaved in any order
+
+// Ids in a merging rollup belong to the rollup, so read the result by value.
+let totals = rollup.snapshot().query_range_by_value(
+    BucketLevel::Year, start, start + Duration::days(1),
+    MeasureId(0), DimensionMask::new().with(DimensionId(0)),
+)?;                               // alpha: sum = 9, samples = 3; beta: 6, 2; gamma: 7, 1
+
+// A plain `RollupEngine::new` folds one engine only; a second engine's batch is refused, e.g.
+//   batch was sealed by source-3, but this rollup folds batches from source-2
+```
+
+The complete program is `examples/merging_engines.rs`.
+
+- Engines may be built from independently constructed schemas as long as they are
+  `is_compatible_with` the rollup's; anything else is rejected with `ApplyError::SchemaMismatch`
+  and changes nothing.
+- Each engine's batches must be applied in the order it sealed them; different engines can be
+  interleaved freely and the result is the same.
+- Use `RollupEngine::new` when one engine feeds the rollup: it does no translation.
+- `Engine`, sealing and merging own no threads, queues or backpressure; scheduling is left to the
+  caller (or a runtime built on top).
 
 The design background and the planned sharding work (worker-local dictionaries and dictionary
 remapping across workers) are described in
@@ -331,6 +383,8 @@ Interned ids are shard-local, so combine shard results by value with
 cargo run --example basic_usage
 cargo run --example custom_aggregate
 cargo run --example tdigest_quantiles
+cargo run --example schema_identity      # same instance, compatible, stable SchemaId
+cargo run --example merging_engines      # several engines into one rollup
 ```
 
 Measured results, the benchmarking method and the memory model are documented in
@@ -340,6 +394,8 @@ Benchmarks (run with `--release`, ideally on an idle machine):
 
 ```sh
 cargo run --release --example shard_scaling -- --shards 1,2,4 --reps 5   # multi-core scaling
+cargo run --release --example merge_scaling -- --workers 1,2,4 --reps 7   # cost of merging engines, coordinator capacity
+cargo run --release --example merge_scaling -- --mode live --workers 2,3 --appliers 1,2 --route key   # producers + appliers
 cargo run --release --example phase_cost                                 # single-thread cost split and allocations per sample
 cargo run --release --example hotpath_parts                              # cost of each piece of one ingest
 cargo run --release --example memory_profile                            # memory model
