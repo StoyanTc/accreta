@@ -440,7 +440,11 @@ fn sharded_producers_applier_and_lock_free_readers_match_the_oracle() {
         x ^= x << 13;
         x ^= x >> 7;
         x ^= x << 17;
-        let late = if x.is_multiple_of(5) { (x >> 8) % 90_000 } else { 0 } as i64;
+        let late = if x.is_multiple_of(5) {
+            (x >> 8) % 90_000
+        } else {
+            0
+        } as i64;
         let ts = t0() + Duration::seconds((i as i64) * 4 - late);
         let host = hosts[(x >> 20) as usize % hosts.len()];
         let value = ((x >> 32) % 200) as f64 - 100.0;
