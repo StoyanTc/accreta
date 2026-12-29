@@ -1,6 +1,6 @@
 //! The [`Aggregator`] trait: turning raw samples into monoid states.
 
-use crate::{measures::FromValue, monoid::Monoid};
+use crate::{errors::StateError, measures::FromValue, monoid::Monoid};
 
 /// A [`Monoid`] state that additionally knows how to incorporate one raw
 /// measure value.
@@ -35,6 +35,25 @@ where
     /// to no configuration.
     fn canonical_config() -> Vec<u8> {
         Vec::new()
+    }
+
+    /// Appends this state to `out`, for [checkpoints](crate::codec).
+    ///
+    /// The bytes must be read back by [`decode_state`](Self::decode_state). Bump
+    /// [`VERSION`](Self::VERSION) if the layout changes. The default reports
+    /// [`StateError::Unsupported`].
+    fn encode_state(&self, _out: &mut Vec<u8>) -> Result<(), StateError> {
+        Err(StateError::Unsupported(Self::NAME))
+    }
+
+    /// Rebuilds a state from exactly the bytes written by [`encode_state`](Self::encode_state).
+    ///
+    /// Return [`StateError::Malformed`] for bad input rather than panicking.
+    fn decode_state(_bytes: &[u8]) -> Result<Self, StateError>
+    where
+        Self: Sized,
+    {
+        Err(StateError::Unsupported(Self::NAME))
     }
 
     /// Fold one raw measure value into this state.

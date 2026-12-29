@@ -420,3 +420,17 @@ Licensed under either of
 - MIT license ([LICENSE-MIT](../LICENSE-MIT))
 
 at your option.
+
+## Checkpoints
+
+A rollup can be written to bytes and restored after a restart:
+
+```rust,ignore
+let checkpoint = rollup.checkpoint();      // cheap: buckets are shared
+let bytes = checkpoint.encode()?;          // can run on another thread
+let rollup = RollupEngine::restore(schema, retention, &bytes)?;
+```
+
+The restored rollup is a merging one, so newly created engines can feed it. The schema must have
+the same `SchemaId`. Storing the bytes durably (temporary file, fsync, rename) is up to the caller.
+Custom aggregates must implement `Aggregator::encode_state` and `decode_state`.

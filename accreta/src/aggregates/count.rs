@@ -1,6 +1,8 @@
 //! Running count of samples seen.
 
 use crate::aggregator::Aggregator;
+use crate::codec::Reader;
+use crate::errors::StateError;
 use crate::monoid::Monoid;
 
 /// The number of samples seen so far.
@@ -28,6 +30,18 @@ impl Aggregator for Count {
     type Input = ();
 
     const NAME: &'static str = "count";
+
+    fn encode_state(&self, out: &mut Vec<u8>) -> Result<(), StateError> {
+        out.extend_from_slice(&self.0.to_le_bytes());
+        Ok(())
+    }
+
+    fn decode_state(bytes: &[u8]) -> Result<Self, StateError> {
+        let mut input = Reader::new(bytes);
+        let count = input.u64()?;
+        input.finish()?;
+        Ok(Self(count))
+    }
 
     fn update(&self, _input: ()) -> Self {
         Self(self.0 + 1)

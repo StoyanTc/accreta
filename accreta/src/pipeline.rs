@@ -62,10 +62,11 @@ use thiserror::Error;
 
 use crate::aggregate_set::{AggregateSet, Schema};
 use crate::bucket::{Bucket, BucketLevel};
+use crate::codec::{self, Kind, RollupCheckpoint, put_u64};
 use crate::dimensions::{
     DictionaryMap, DimensionId, DimensionKey, DimensionMask, DimensionValueId,
 };
-use crate::errors::SchemaError;
+use crate::errors::{SchemaError, StateError};
 use crate::level_ops;
 use crate::measures::MeasureId;
 use crate::retention::Retention;
@@ -589,6 +590,74 @@ impl RollupEngine {
         self.view.clone()
     }
 
+    /// Captures everything applied so far, ready to [encode](RollupCheckpoint::encode).
+    ///
+    /// As cheap as [`snapshot`](Self::snapshot): buckets are shared, not copied, so the encoding
+    /// can run on another thread while this engine keeps applying batches.
+    pub fn checkpoint(&self) -> RollupCheckpoint {
+        RollupCheckpoint {
+            view: self.view.clone(),
+            floors: self.floors,
+            stats: self.stats,
+        }
+    }
+
+    /// Rebuilds a [merging](Self::merging) rollup from [`RollupCheckpoint::encode`].
+    ///
+    /// Source ids and batch sequence numbers only mean something inside one process, so none
+    /// are restored: engines created afterwards are new sources whose dictionaries are remapped
+    /// onto the restored one. Do not apply batches sealed before the checkpoint to the result.
+    pub fn restore(schema: Schema, retention: Retention, bytes: &[u8]) -> Result<Self, StateError> {
+        let mut input = codec::open(Kind::Rollup, &schema, bytes)?;
+        let mut rollup = Self::merging_with_retention(schema, retention);
+        let dimension_count = rollup.view.schema.dimension_count();
+        let merge = rollup.merge.as_mut().expect("created as merging");
+
+        let mut lens = Vec::with_capacity(dimension_count);
+        for dimension in 0..dimension_count {
+            let names: Vec<String> = input.names()?.into_iter().map(str::to_owned).collect();
+            for (id, name) in names.iter().enumerate() {
+                let interner = &mut merge.interners[dimension];
+                if interner
+                    .insert(name.clone(), id as DimensionValueId)
+                    .is_some()
+                {
+                    return Err(StateError::Malformed("duplicate dimension value"));
+                }
+            }
+            lens.push(names.len());
+            if !names.is_empty() {
+                rollup.view.dictionary.push(DictionaryUpdate {
+                    dimension: DimensionId(dimension as u8),
+                    first_id: 0,
+                    names,
+                });
+            }
+        }
+        rollup.floors = input.floors()?;
+        rollup.stats = RollupStats {
+            batches: input.u64()?,
+            deltas_folded: input.u64()?,
+            deltas_dropped: input.u64()?,
+        };
+        for level in BucketLevel::ALL {
+            let mut buckets: Vec<(DateTime<Utc>, Arc<Bucket>)> = Vec::new();
+            for _ in 0..input.count(16)? {
+                let bucket = Bucket::decode(level, &rollup.view.schema, &lens, &mut input)?;
+                if buckets
+                    .last()
+                    .is_some_and(|(last, _)| *last >= bucket.start())
+                {
+                    return Err(StateError::Malformed("buckets out of order"));
+                }
+                buckets.push((bucket.start(), Arc::new(bucket)));
+            }
+            rollup.view.levels[level as usize] = TimeMap::from_sorted(buckets);
+        }
+        input.finish()?;
+        Ok(rollup)
+    }
+
     /// Fold one sealed batch into every level, each contribution exactly once.
     ///
     /// Either the whole batch is applied or, on error, nothing is. A contribution is skipped at
@@ -794,5 +863,31 @@ impl RollupEngine {
             let floor = &mut self.floors[level as usize];
             *floor = Some(floor.map_or(cutoff, |existing| existing.max(cutoff)));
         }
+    }
+}
+
+impl RollupCheckpoint {
+    /// Serializes the buckets, dictionary, retention floors and counters.
+    pub fn encode(&self) -> Result<Vec<u8>, StateError> {
+        let mut out = codec::header(Kind::Rollup, &self.view.schema);
+        for dimension in 0..self.view.schema.dimension_count() {
+            let chunks = &self.view.dictionary.dimensions[dimension];
+            codec::put_names(
+                &mut out,
+                self.view.dictionary.len(dimension),
+                chunks.iter().flat_map(|chunk| chunk.names.iter()),
+            );
+        }
+        codec::put_floors(&mut out, &self.floors);
+        put_u64(&mut out, self.stats.batches);
+        put_u64(&mut out, self.stats.deltas_folded);
+        put_u64(&mut out, self.stats.deltas_dropped);
+        for level in &self.view.levels {
+            put_u64(&mut out, level.len() as u64);
+            for (_, bucket) in level.iter() {
+                bucket.encode(&mut out)?;
+            }
+        }
+        Ok(codec::seal_checksum(out))
     }
 }

@@ -28,6 +28,8 @@
 use std::f64::consts::PI;
 
 use crate::aggregator::Aggregator;
+use crate::codec::{Reader, put_u64};
+use crate::errors::StateError;
 use crate::monoid::Monoid;
 
 /// Default t-digest compression factor, used by [`TDigest::identity`] when no other value has
@@ -325,6 +327,67 @@ impl Aggregator for TDigest {
 
     fn canonical_config() -> Vec<u8> {
         (DEFAULT_TDIGEST_COMPRESSION as u64).to_le_bytes().to_vec()
+    }
+
+    // Buffered samples are written as they are, so a restored digest behaves exactly like the
+    // original one, including when it next compresses.
+    fn encode_state(&self, out: &mut Vec<u8>) -> Result<(), StateError> {
+        put_u64(out, self.compression as u64);
+        put_u64(out, self.count);
+        out.extend_from_slice(&self.min.to_le_bytes());
+        out.extend_from_slice(&self.max.to_le_bytes());
+        put_u64(out, self.centroids.len() as u64);
+        for centroid in &self.centroids {
+            out.extend_from_slice(&centroid.mean.to_le_bytes());
+            put_u64(out, centroid.weight);
+        }
+        put_u64(out, self.buffer.len() as u64);
+        for value in &self.buffer {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn decode_state(bytes: &[u8]) -> Result<Self, StateError> {
+        let mut input = Reader::new(bytes);
+        let compression = usize::try_from(input.u64()?)
+            .map_err(|_| StateError::Malformed("compression out of range"))?;
+        let count = input.u64()?;
+        let min = input.f64()?;
+        let max = input.f64()?;
+
+        let centroid_count = input.count(16)?;
+        let mut centroids = Vec::with_capacity(centroid_count);
+        let mut weight = 0u64;
+        for _ in 0..centroid_count {
+            let centroid = Centroid {
+                mean: input.f64()?,
+                weight: input.u64()?,
+            };
+            weight = weight
+                .checked_add(centroid.weight)
+                .ok_or(StateError::Malformed("weight overflow"))?;
+            centroids.push(centroid);
+        }
+
+        let buffered = input.count(8)?;
+        let mut buffer = Vec::with_capacity(buffered);
+        for _ in 0..buffered {
+            buffer.push(input.f64()?);
+        }
+        input.finish()?;
+
+        if weight.checked_add(buffered as u64) != Some(count) {
+            return Err(StateError::Malformed("digest weights do not add up"));
+        }
+        Ok(Self {
+            centroids,
+            buffer,
+            compression,
+            count,
+            min,
+            max,
+        })
     }
 
     fn update(&self, value: f64) -> Self {

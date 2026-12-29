@@ -1,6 +1,8 @@
 //! Running maximum.
 
 use crate::aggregator::Aggregator;
+use crate::codec::{Reader, put_number};
+use crate::errors::StateError;
 use crate::measures::{FromValue, MeasureNumber};
 use crate::monoid::Monoid;
 
@@ -55,6 +57,25 @@ where
     type Input = T;
 
     const NAME: &'static str = "max";
+
+    fn encode_state(&self, out: &mut Vec<u8>) -> Result<(), StateError> {
+        out.push(u8::from(self.0.is_some()));
+        match self.0 {
+            Some(value) => put_number(out, value),
+            None => Ok(()),
+        }
+    }
+
+    fn decode_state(bytes: &[u8]) -> Result<Self, StateError> {
+        let mut input = Reader::new(bytes);
+        let value = match input.u8()? {
+            0 => None,
+            1 => Some(input.number()?),
+            _ => return Err(StateError::Malformed("bad option tag")),
+        };
+        input.finish()?;
+        Ok(Self(value))
+    }
 
     fn update(&self, value: T) -> Self {
         match self.0 {
