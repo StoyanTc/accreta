@@ -4,6 +4,10 @@ All notable changes to the Accreta project are documented here.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+### Core (`accreta`)
+
 ### Added
 
 - State serialization: `RollupEngine::checkpoint().encode()` / `RollupEngine::restore`, and

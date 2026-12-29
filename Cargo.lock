@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "accreta"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "arc-swap",
  "chrono",
@@ -16,7 +16,7 @@ dependencies = [
 
 [[package]]
 name = "accreta-ffi"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "accreta",
  "cbindgen",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "accreta-metrics"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "accreta",
  "argon2",
