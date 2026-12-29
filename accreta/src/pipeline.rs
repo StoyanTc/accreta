@@ -614,10 +614,10 @@ impl RollupEngine {
         let merge = rollup.merge.as_mut().expect("created as merging");
 
         let mut lens = Vec::with_capacity(dimension_count);
-        for dimension in 0..dimension_count {
+        for (dimension, interner) in merge.interners.iter_mut().enumerate().take(dimension_count) {
             let names: Vec<String> = input.names()?.into_iter().map(str::to_owned).collect();
             for (id, name) in names.iter().enumerate() {
-                let interner = &mut merge.interners[dimension];
+                //let interner = &mut merge.interners[dimension];
                 if interner
                     .insert(name.clone(), id as DimensionValueId)
                     .is_some()
