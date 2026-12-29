@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "accreta-java"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "accreta",
  "chrono",
@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "accreta-node"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "accreta",
  "chrono",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "accreta-py"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "accreta",
  "chrono",
