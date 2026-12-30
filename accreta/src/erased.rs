@@ -12,6 +12,7 @@ use std::any::{Any, TypeId};
 use std::fmt::Debug;
 
 use crate::aggregator::Aggregator;
+use crate::errors::StateError;
 use crate::measures::{FromValue, MeasureValue};
 use crate::monoid::Monoid;
 
@@ -41,6 +42,9 @@ pub trait ErasedState: Debug + Send + Sync {
     /// engine is built from the same set of factories, this should never happen in practice; see
     /// [`crate::aggregate_set::AggregateSet::merge`] for the invariant that guarantees it.
     fn merge_erased_in_place(&mut self, other: &dyn ErasedState);
+
+    /// Appends the serialized state to `out`; see [`Aggregator::encode_state`].
+    fn encode_erased(&self, out: &mut Vec<u8>) -> Result<(), StateError>;
 
     /// Access the concrete type for downcasting, e.g. via
     /// [`AggregateSet::get`](crate::aggregate_set::AggregateSet::get).
@@ -75,6 +79,10 @@ where
         *self = Monoid::merge(self, other);
     }
 
+    fn encode_erased(&self, out: &mut Vec<u8>) -> Result<(), StateError> {
+        self.encode_state(out)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -90,6 +98,8 @@ impl Clone for Box<dyn ErasedState> {
     }
 }
 
+type DecodeFn = fn(&[u8]) -> Result<Box<dyn ErasedState>, StateError>;
+
 /// A factory that produces fresh identity states for one named aggregate.
 ///
 /// An [`AggregateSet`](crate::aggregate_set::AggregateSet) is configured with a slice of these
@@ -103,6 +113,7 @@ pub struct AggregateFactory {
     config: Vec<u8>,
     type_id: TypeId,
     make: fn() -> Box<dyn ErasedState>,
+    decode: DecodeFn,
 }
 
 impl AggregateFactory {
@@ -121,6 +132,7 @@ impl AggregateFactory {
             config: A::canonical_config(),
             type_id: TypeId::of::<A>(),
             make: || Box::new(A::identity()),
+            decode: |bytes| Ok(Box::new(A::decode_state(bytes)?)),
         }
     }
 
@@ -150,6 +162,11 @@ impl AggregateFactory {
             && self.version == other.version
             && self.config == other.config
             && self.type_id == other.type_id
+    }
+
+    /// Rebuild a state written by [`ErasedState::encode_erased`].
+    pub fn decode(&self, bytes: &[u8]) -> Result<Box<dyn ErasedState>, StateError> {
+        (self.decode)(bytes)
     }
 
     /// Produce a fresh identity state.

@@ -57,6 +57,7 @@
 //! | [`aggregate_set`] | `Schema` + `AggregateSet`: a named collection of states |
 //! | [`bucket`] | `BucketLevel` + `Bucket`: a time window holding an `AggregateSet` per dimension group |
 //! | [`retention`] | `Retention`: how long buckets are kept at each level |
+//! | [`codec`] | Checkpoints: serializing buckets, aggregates and dictionaries |
 //! | [`engine`] | `Engine`: owns the bucket hierarchy, drives ingestion, rollup, and pruning |
 //!
 //! ## Adding a new aggregate
@@ -130,6 +131,7 @@ pub mod aggregate_set;
 pub mod aggregates;
 pub mod aggregator;
 pub mod bucket;
+pub mod codec;
 pub mod dimensions;
 pub mod engine;
 pub mod erased;
@@ -146,11 +148,13 @@ pub(crate) mod time_map;
 pub use aggregate_set::{AggregateSet, Schema, SchemaBuilder};
 pub use aggregator::Aggregator;
 pub use bucket::{Bucket, BucketLevel};
+pub use codec::RollupCheckpoint;
 pub use dimensions::{
     DimensionDictionary, DimensionId, DimensionKey, DimensionMask, DimensionValueId,
     DimensionValues,
 };
 pub use engine::{Engine, IngestOutcome, IngestStats};
+pub use errors::StateError;
 pub use monoid::Monoid;
 pub use pipeline::{
     ApplyError, ApplyReport, RollupEngine, RollupSnapshot, RollupStats, SealedBatch, SourceId,

@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.dependencies]
-accreta = { path = "accreta", version = "0.7.0" }
+accreta = { path = "accreta", version = "0.8.0" }
 
 # PLACE YOUR WORKSPACE-WIDE PROFILES HERE:
 [profile.release]

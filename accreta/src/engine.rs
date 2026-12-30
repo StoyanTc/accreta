@@ -6,8 +6,9 @@ use chrono::{DateTime, Utc};
 
 use crate::aggregate_set::{AggregateSet, Schema};
 use crate::bucket::{Bucket, BucketLevel};
+use crate::codec::{self, Kind, put_u64};
 use crate::dimensions::{DimensionDictionaries, DimensionKey, DimensionMask};
-use crate::errors::{IngestError, SchemaError};
+use crate::errors::{IngestError, SchemaError, StateError};
 use crate::level_ops;
 use crate::measures::{MeasureId, MeasureValue};
 use crate::pipeline::{DictionaryUpdate, EngineSource, SealedBatch};
@@ -589,6 +590,74 @@ impl Engine {
     /// its retention cutoff: pruning it before [`Engine::rollup`] has folded it upward would
     /// permanently lose its contribution to every coarser level. Every other bucket can go
     /// regardless of its neighbours, because parents are never rebuilt from children.
+    /// Serializes the buckets, dictionaries, retention floors and ingest counters.
+    ///
+    /// Fails with [`StateError::PendingDeltas`] if samples were ingested since the last
+    /// [`rollup`](Self::rollup) or [`seal`](Self::seal). [`Retention`] is configuration and is
+    /// not written. See [`crate::codec`].
+    pub fn encode_state(&self) -> Result<Vec<u8>, StateError> {
+        if !self.dirty.is_empty() {
+            return Err(StateError::PendingDeltas);
+        }
+        let mut out = codec::header(Kind::Engine, &self.schema);
+        for dictionary in &self.dictionaries.dictionaries {
+            codec::put_names(&mut out, dictionary.len(), dictionary.names_from(0));
+        }
+        codec::put_floors(&mut out, &self.pruned_cutoff);
+        put_u64(&mut out, self.stats.applied);
+        put_u64(&mut out, self.stats.late_folded);
+        put_u64(&mut out, self.stats.dropped);
+        for buckets in self.buckets.values() {
+            put_u64(&mut out, buckets.len() as u64);
+            for bucket in buckets.values() {
+                bucket.encode(&mut out)?;
+            }
+        }
+        Ok(codec::seal_checksum(out))
+    }
+
+    /// Rebuilds an engine from [`encode_state`](Self::encode_state).
+    ///
+    /// The result is a new source: its first [`seal`](Self::seal) exports the whole dictionary,
+    /// and its deltas hold only samples ingested after the restore.
+    pub fn restore(schema: Schema, retention: Retention, bytes: &[u8]) -> Result<Self, StateError> {
+        let mut input = codec::open(Kind::Engine, &schema, bytes)?;
+        let mut engine = Engine::with_retention(schema, retention);
+        for dictionary in &mut engine.dictionaries.dictionaries {
+            for (index, name) in input.names()?.into_iter().enumerate() {
+                if dictionary.get_or_insert(name) as usize != index {
+                    return Err(StateError::Malformed("duplicate dimension value"));
+                }
+            }
+        }
+        engine.pruned_cutoff = input.floors()?;
+        engine.stats = IngestStats {
+            applied: input.u64()?,
+            late_folded: input.u64()?,
+            dropped: input.u64()?,
+        };
+        let lens: Vec<usize> = engine
+            .dictionaries
+            .dictionaries
+            .iter()
+            .map(|d| d.len())
+            .collect();
+        for level in BucketLevel::ALL {
+            let buckets = engine
+                .buckets
+                .get_mut(&level)
+                .expect("every level is always present");
+            for _ in 0..input.count(16)? {
+                let bucket = Bucket::decode(level, &engine.schema, &lens, &mut input)?;
+                if buckets.insert(bucket.start(), bucket).is_some() {
+                    return Err(StateError::Malformed("duplicate bucket"));
+                }
+            }
+        }
+        input.finish()?;
+        Ok(engine)
+    }
+
     pub fn prune(&mut self) {
         for level in BucketLevel::ALL {
             let Some(max_age) = self.retention.max_age_for(level) else {

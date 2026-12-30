@@ -3,6 +3,8 @@
 use std::ops::Add;
 
 use crate::aggregator::Aggregator;
+use crate::codec::{Reader, put_number};
+use crate::errors::StateError;
 use crate::measures::{FromValue, MeasureNumber};
 use crate::monoid::Monoid;
 
@@ -40,6 +42,17 @@ where
     type Input = T;
 
     const NAME: &'static str = "sum";
+
+    fn encode_state(&self, out: &mut Vec<u8>) -> Result<(), StateError> {
+        put_number(out, self.0)
+    }
+
+    fn decode_state(bytes: &[u8]) -> Result<Self, StateError> {
+        let mut input = Reader::new(bytes);
+        let value = input.number()?;
+        input.finish()?;
+        Ok(Self(value))
+    }
 
     fn update(&self, value: T) -> Self {
         Self(self.0 + value)

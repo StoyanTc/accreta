@@ -4,6 +4,18 @@ All notable changes to the Accreta project are documented here.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+### Core (`accreta`)
+
+### Added
+
+- State serialization: `RollupEngine::checkpoint().encode()` / `RollupEngine::restore`, and
+  `Engine::encode_state` / `Engine::restore`, covering buckets, aggregate states, dictionaries,
+  retention floors and counters.
+- `Aggregator::encode_state` / `decode_state`, implemented by all built-ins. Custom aggregates
+  keep compiling and report `StateError::Unsupported` until they implement both.
+
 ## [0.7.0] - 2026-12-17
 
 ### Core (`accreta`)

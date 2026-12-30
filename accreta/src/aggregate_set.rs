@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use crate::DimensionId;
 use crate::aggregator::Aggregator;
+use crate::codec::{Reader, put_u64};
 use crate::erased::{AggregateFactory, ErasedState};
-use crate::errors::SchemaError;
+use crate::errors::{SchemaError, StateError};
 use crate::measures::{MeasureDefinition, MeasureId, MeasureNumber, MeasureValue};
 use crate::sample::Sample;
 use crate::schema_id::{self, SchemaId};
@@ -464,6 +465,38 @@ impl AggregateSet {
     /// Re-point this set at `schema`, an instance the caller has verified to be
     /// [compatible](Schema::is_compatible_with) with the one it was built from. The states are
     /// positional and unchanged; afterwards the set can be merged with sets built from `schema`.
+    /// Appends each aggregate's state, length-prefixed, in schema order.
+    pub(crate) fn encode_states(&self, out: &mut Vec<u8>) -> Result<(), StateError> {
+        for state in &self.states {
+            let at = out.len();
+            put_u64(out, 0);
+            state.encode_erased(out)?;
+            let len = (out.len() - at - 8) as u64;
+            out[at..at + 8].copy_from_slice(&len.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode_states(
+        schema: &Schema,
+        measure: MeasureId,
+        input: &mut Reader<'_>,
+    ) -> Result<AggregateSet, StateError> {
+        let definition = schema
+            .measure(measure)
+            .ok_or(StateError::Malformed("unknown measure"))?;
+        let states = definition
+            .factories
+            .iter()
+            .map(|factory| factory.decode(input.bytes()?))
+            .collect::<Result<_, _>>()?;
+        Ok(AggregateSet {
+            schema: schema.clone(),
+            measure,
+            states,
+        })
+    }
+
     pub(crate) fn rebase(&mut self, schema: &Schema) {
         self.schema = schema.clone();
     }

@@ -4,7 +4,9 @@
 use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc, Weekday};
 
 use crate::aggregate_set::{AggregateSet, Schema};
+use crate::codec::{Reader, put_u64};
 use crate::dimensions::{DimensionKey, DimensionValueId, FastMap};
+use crate::errors::StateError;
 use crate::measures::MeasureValue;
 use crate::sample::Sample;
 
@@ -369,6 +371,64 @@ impl Bucket {
     ///
     /// If a key refers to a value id the table has no entry for (a batch that does not belong
     /// to the dictionary the table was built from).
+    /// Writes the start and every group. Groups are sorted by key, so equal buckets give equal
+    /// bytes. Delta tracking is not written: see [`Bucket::decode`].
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), StateError> {
+        out.extend_from_slice(&self.start.timestamp().to_le_bytes());
+        let mut groups: Vec<_> = self.groups.iter().collect();
+        groups.sort_unstable_by(|a, b| a.0.values().cmp(b.0.values()));
+        put_u64(out, groups.len() as u64);
+        for (key, sets) in groups {
+            for id in key.values() {
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            for set in sets {
+                set.encode_states(out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a bucket whose contents count as already taken: the next delta holds only samples
+    /// added after this point. `dictionary_lens` bounds the value ids of each dimension.
+    pub(crate) fn decode(
+        level: BucketLevel,
+        schema: &Schema,
+        dictionary_lens: &[usize],
+        input: &mut Reader<'_>,
+    ) -> Result<Bucket, StateError> {
+        let start = input.timestamp()?;
+        if level.truncate(start) != start {
+            return Err(StateError::Malformed("bucket start is not aligned"));
+        }
+        let mut bucket = Bucket::new(level, start);
+        bucket.taken_once = true;
+        let group_count = input.count(4 * dictionary_lens.len())?;
+        bucket.groups.reserve(group_count);
+        for _ in 0..group_count {
+            let mut key = Vec::with_capacity(dictionary_lens.len());
+            for &len in dictionary_lens {
+                let id = input.u32()?;
+                if id as usize >= len {
+                    return Err(StateError::Malformed("unknown dimension value id"));
+                }
+                key.push(id);
+            }
+            let sets = schema
+                .measure_ids()
+                .map(|measure| AggregateSet::decode_states(schema, measure, input))
+                .collect::<Result<_, _>>()?;
+            if bucket
+                .groups
+                .insert(DimensionKey::from_values(key), sets)
+                .is_some()
+            {
+                return Err(StateError::Malformed("duplicate group"));
+            }
+        }
+        Ok(bucket)
+    }
+
     pub(crate) fn into_remapped(
         self,
         remap: &[Vec<DimensionValueId>],
